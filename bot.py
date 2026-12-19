@@ -1,4 +1,4 @@
-"""
+﻿"""
 Reel inbox bot: share an Instagram reel to this Telegram bot and it downloads
 the video plus its caption/metadata into data/reels/ for the processing worker.
 
@@ -14,6 +14,8 @@ import asyncio
 import json
 import os
 import re
+import http.cookiejar
+import requests
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,7 +34,27 @@ REELS = DATA / "reels"
 INBOX = DATA / "inbox.jsonl"
 REELS.mkdir(parents=True, exist_ok=True)
 
-IG_URL = re.compile(r"https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[\w-]+")
+IG_URL = re.compile(r"https?://(?:www\.)?instagram\.com/(?:share/(?:reel/|p/)?|reel/|reels/|p/|tv/)[\w-]+")
+
+
+def resolve(url: str) -> str:
+    """Turn instagram.com/share/... links into the real /reel/<id> link."""
+    if "/share/" not in url:
+        return url
+    session = requests.Session()
+    session.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    try:
+        jar = http.cookiejar.MozillaCookieJar(COOKIES_FILE)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        session.cookies = jar
+    except (OSError, http.cookiejar.LoadError):
+        pass
+    try:
+        final = session.get(url, allow_redirects=True, timeout=20).url
+    except requests.RequestException:
+        return url
+    match = re.search(r"instagram\.com/(?:reel|reels|p|tv)/[\w-]+", final)
+    return "https://www." + match.group(0) if match else url
 
 # one download at a time, so Instagram sees a person, not a script
 download_lock = asyncio.Lock()
@@ -84,6 +106,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("Got it. Downloading...")
         async with download_lock:
             try:
+                url = await asyncio.to_thread(resolve, url)
                 result = await asyncio.to_thread(download, url)
                 log({"url": url, "status": "downloaded", **result})
                 await update.message.reply_text(
@@ -99,6 +122,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.TEXT | filters.CAPTION, on_message))
+    print("Bot running. Send a reel link in Telegram. Ctrl+C to stop.")
     app.run_polling(allowed_updates=["message"])  # long polling: no public URL needed
 
 
