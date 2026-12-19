@@ -53,9 +53,9 @@ KINDS = [
 SCHEMA = {
     "type": "object",
     "properties": {
-        "kind": {"type": "string", "enum": KINDS},
-        "topic": {"type": "string"},
         "summary": {"type": "string"},
+        "topic": {"type": "string"},
+        "kind": {"type": "string", "enum": KINDS},
         "action": {"type": "string"},
         "deadline": {"type": ["string", "null"]},
         "deadline_source": {"type": ["string", "null"]},
@@ -63,7 +63,7 @@ SCHEMA = {
         "links_mentioned": {"type": "array", "items": {"type": "string"}},
         "tags": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["kind", "topic", "summary", "action", "deadline", "deadline_source",
+    "required": ["summary", "topic", "kind", "action", "deadline", "deadline_source",
                  "effort_minutes", "links_mentioned", "tags"],
 }
 
@@ -72,7 +72,7 @@ Use ONLY the caption, transcript and frames below. Never add facts from your own
 Never write a URL or domain that is not written in the caption or transcript, in any field.
 
 Fill every field:
-- kind: one of the allowed values.
+- kind: one of the allowed values. Decide it from what the caption and transcript are about; frames only add detail.
 - topic: 2-6 words.
 - summary: at most 2 short sentences, what the reel actually says or shows.
 - action: one concrete thing the student could do with it (e.g. "Register before the deadline", "Try the code in a notebook").
@@ -138,7 +138,7 @@ def ask_local_model(caption: str, uploader: str, transcript: str, frames: list[s
     prompt = PROMPT.format(today=date.today().isoformat(), uploader=uploader or "unknown",
                            caption=caption[:2000] or "(none)", transcript=transcript[:6000] or "(no speech)")
     body = {
-        "model": LOCAL_MODEL,
+        "model": LOCAL_MODEL, "frames_used": len(frames),
         "messages": [{"role": "user", "content": prompt, "images": frames}],
         "format": SCHEMA,
         "think": False,          # routine extraction: no long reasoning on a laptop CPU
@@ -253,6 +253,8 @@ def process(entry: dict) -> None:
         t_media = time.time()
         transcript = transcribe(video, tmp)
         t_whisper = time.time()
+        if len(transcript.split()) >= 40:   # talking reel: skip images
+            frames = []   # talking reel: the transcript carries it
     record = ask_local_model(caption, uploader, transcript, frames)
     t_llm = time.time()
     print(f"  media {t_media - started:.0f}s | whisper {t_whisper - t_media:.0f}s | llm {t_llm - t_whisper:.0f}s")
@@ -261,7 +263,7 @@ def process(entry: dict) -> None:
     record = check_text_fields(record, caption, transcript)
     record.update({
         "id": rid, "url": entry["url"], "uploader": uploader, "duration_s": round(seconds, 1),
-        "transcript": transcript, "caption": caption, "model": LOCAL_MODEL,
+        "transcript": transcript, "caption": caption, "model": LOCAL_MODEL, "frames_used": len(frames),
         "processed_at": datetime.now().isoformat(timespec="seconds"),
         "processing_s": round(time.time() - started, 1),
     })
