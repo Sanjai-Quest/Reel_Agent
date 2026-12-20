@@ -24,10 +24,11 @@ import io
 import actions
 import events
 import planner
+import welcome
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
-from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
-                          MessageHandler, filters)
+from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, TypeHandler, filters)
 from yt_dlp import YoutubeDL
 
 load_dotenv()
@@ -378,6 +379,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if query.data.startswith("pg:"):
         await on_page(update, context)
+        return
+    if query.data.startswith("help:"):
+        key = query.data[5:]
+        if key == "home":
+            text, buttons = welcome.owner_start(update.effective_user.first_name or "there")
+        else:
+            text, buttons = welcome.help_page(key)
+        await query.answer()
+        try:
+            await query.edit_message_text(text, reply_markup=buttons)
+        except Exception:
+            pass  # same text as before: Telegram refuses a no-op edit
         return
     action, rid, *rest = query.data.split(":")
     record = load_result(rid)
@@ -743,8 +756,49 @@ async def on_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("Saved. New reels will be tailored to this.")
 
 
+async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs before every handler. Anyone who isn't the owner gets one friendly note, then nothing else runs."""
+    user = update.effective_user
+    if not OWNER_ID or user is None or user.id == OWNER_ID:
+        return  # owner (or first-time setup): carry on to the normal handlers
+    if update.callback_query:
+        await update.callback_query.answer("This is a private bot.", show_alert=False)
+    elif update.effective_message:
+        reply, new = welcome.first_visit_today(user.id)
+        if reply:
+            await update.effective_message.reply_text(welcome.visitor_text(context.bot_data.get("owner_name", "")),
+                                                      disable_web_page_preview=True)
+        if new:
+            who = f"@{user.username}" if user.username else (user.full_name or str(user.id))
+            try:
+                await context.bot.send_message(OWNER_ID, f"\U0001f440 {who} opened your bot. They got the intro note.")
+            except Exception:
+                pass
+    raise ApplicationHandlerStop
+
+
+async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not OWNER_ID:
+        await update.message.reply_text(f"Your Telegram id is {update.effective_user.id}. "
+                                        "Put it in .env as OWNER_ID and restart.")
+        return
+    text, buttons = welcome.owner_start(update.effective_user.first_name or "there")
+    await update.message.reply_text(text, reply_markup=buttons)
+
+
 async def set_menu(app: Application) -> None:
+    try:
+        await app.bot.set_my_short_description(welcome.SHORT_DESCRIPTION)
+        await app.bot.set_my_description(welcome.DESCRIPTION)
+    except Exception as exc:
+        print(f"couldn't set bot description: {exc}")
+    if OWNER_ID:
+        try:
+            app.bot_data["owner_name"] = (await app.bot.get_chat(OWNER_ID)).first_name or ""
+        except Exception:
+            app.bot_data["owner_name"] = ""
     await app.bot.set_my_commands([
+        BotCommand("help", "How this bot works, and setup"),
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
@@ -761,6 +815,8 @@ async def set_menu(app: Application) -> None:
 
 def main() -> None:
     app = Application.builder().token(BOT_TOKEN).post_init(set_menu).build()
+    app.add_handler(TypeHandler(Update, gate), group=-1)
+    app.add_handler(CommandHandler(["start", "help"], on_start))
     app.add_handler(CommandHandler("stats", on_stats))
     app.add_handler(CommandHandler("find", on_find))
     app.add_handler(CommandHandler("recent", on_recent))

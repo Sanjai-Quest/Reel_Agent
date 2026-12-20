@@ -80,6 +80,15 @@ GEMINI_MODEL=...       # optional, comma list of Gemini models to try in order
 Run in the background: `run_all.py` (started at login by a scheduled task), or
 `start.ps1` to watch the output. `stop.ps1` / `restart.ps1` after code changes.
 
+## First impressions
+
+- Before anyone presses Start, Telegram shows the bot's description ("What can this bot do?"), set by the bot itself.
+- `/start` or `/help` (you): a setup checklist (free time, about you, events you liked) and a guide with buttons:
+  what happens to a reel, planning, events, finding things, all commands.
+- Anyone else who opens the bot gets one short note (per day) explaining what it is, that it's private,
+  and a link to this repo. You get a one-line heads-up the first time someone new opens it.
+  Set `REPO_URL` in `.env` to change the link.
+
 ## Run it 24/7 on Azure (free with Azure for Students)
 
 The server runs the same code with `CLOUD=1`: Groq does all the AI work, no Ollama or local Whisper
