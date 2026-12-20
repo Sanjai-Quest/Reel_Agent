@@ -2,7 +2,9 @@
 Events radar: finds open hackathons that fit you, without you sharing a reel.
 
 Sources (their public listing endpoints; not official APIs, so any of them can change or break):
-  Devpost, Unstop, Devfolio
+  Devpost, Unstop, Devfolio (hackathons) and Luma (meetups, talks, workshops near your city)
+Daily: hackathons and Luma events that match your topics. Friday evening: everything on Luma near you
+this Saturday and Sunday, topic matches first.
 Filter (data/events.json, change with /events in Telegram):
   online events, or in-person in your cities; registration still open; matches your topics
 Each new match is saved as a normal result (kind hackathon_or_event) so it gets a card, a planned slot
@@ -10,6 +12,7 @@ before its deadline, reminders, search, and the calendar button, like any reel.
 """
 import hashlib
 import json
+import math
 import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -25,7 +28,9 @@ DEFAULTS = {
     "cities": ["chennai"],
     "topics": ["ai", "ml", "machine learning", "genai", "generative", "llm", "data", "web", "open innovation",
                "agent", "cloud", "fintech", "healthtech", "student"],
-    "max_new_per_run": 5,
+    "max_new_per_run": 6,
+    "lat": 13.0827, "lng": 80.2707,   # Chennai; Luma is searched around this point
+    "radius_km": 60,
 }
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36",
       "Accept": "application/json, text/plain, */*"}
@@ -33,6 +38,12 @@ MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", 
 
 
 # ---------- settings ----------
+
+CITY_POINTS = {"chennai": (13.0827, 80.2707), "bangalore": (12.9716, 77.5946), "bengaluru": (12.9716, 77.5946),
+               "hyderabad": (17.3850, 78.4867), "coimbatore": (11.0168, 76.9558), "mumbai": (19.0760, 72.8777),
+               "pune": (18.5204, 73.8567), "delhi": (28.6139, 77.2090), "kochi": (9.9312, 76.2673),
+               "madurai": (9.9252, 78.1198), "trichy": (10.7905, 78.7047)}
+
 
 def load_settings() -> dict:
     try:
@@ -47,7 +58,9 @@ def save_settings(settings: dict) -> None:
 
 def describe_settings(s: dict) -> str:
     where = (["online"] if s["online"] else []) + [c.title() for c in s["cities"]]
-    return f"Where: {', '.join(where) or 'anywhere'}\nTopics: {', '.join(s['topics']) or 'any'}"
+    near = next((c.title() for c, pt in CITY_POINTS.items() if pt == (s["lat"], s["lng"])), f"{s['lat']}, {s['lng']}")
+    return (f"Hackathons: {', '.join(where) or 'anywhere'}\nLuma events: within {s['radius_km']} km of {near}\n"
+            f"Topics: {', '.join(s['topics']) or 'any'}")
 
 
 # ---------- small helpers ----------
@@ -166,7 +179,62 @@ def fetch_devfolio() -> list[dict]:
     return out
 
 
-SOURCES = {"Devpost": fetch_devpost, "Unstop": fetch_unstop, "Devfolio": fetch_devfolio}
+def _km(lat1, lng1, lat2, lng2) -> float:
+    p = math.pi / 180
+    a = (math.sin((lat2 - lat1) * p / 2) ** 2 +
+         math.cos(lat1 * p) * math.cos(lat2 * p) * math.sin((lng2 - lng1) * p / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(a))
+
+
+def _local(iso: str) -> datetime | None:
+    """UTC time from Luma -> this laptop's local time, without a time zone (like your slots)."""
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+    except (ValueError, AttributeError):
+        return None
+
+
+def fetch_luma() -> list[dict]:
+    s = load_settings()
+    out, cursor = [], None
+    for _ in range(3):  # up to 3 pages
+        params = {"latitude": s["lat"], "longitude": s["lng"], "pagination_limit": 50}
+        if cursor:
+            params["pagination_cursor"] = cursor
+        r = requests.get("https://api.lu.ma/discover/get-paginated-events", headers=UA, timeout=25, params=params)
+        r.raise_for_status()
+        body = r.json()
+        for entry in body.get("entries", []):
+            e = entry.get("event") or {}
+            start, end = _local(e.get("start_at") or entry.get("start_at")), _local(e.get("end_at"))
+            if not e.get("url") or not start:
+                continue
+            online = e.get("location_type") == "online"
+            coord = e.get("coordinate") or {}
+            if not online and coord.get("latitude") is not None and \
+                    _km(s["lat"], s["lng"], coord["latitude"], coord["longitude"]) > s["radius_km"]:
+                continue
+            geo = e.get("geo_address_info") or {}
+            area = ", ".join(x for x in (geo.get("sublocality"), geo.get("city")) if x) or geo.get("city_state", "")
+            cal = entry.get("calendar") or {}
+            ticket = entry.get("ticket_info") or {}
+            price = "free" if ticket.get("is_free") else "paid" if ticket else ""
+            if ticket.get("require_approval"):
+                price += ", needs approval"
+            hosts = [h.get("name") for h in entry.get("hosts") or [] if h.get("name")]
+            ev = _event("Luma", e.get("name"), f"https://luma.com/{e['url']}", start.date(), online,
+                        "" if online else area, [], cal.get("name") or (hosts[0] if hosts else ""), "", start)
+            ev.update({"ends": end, "price": price.strip(", "),
+                       "address": geo.get("full_address") if geo.get("mode") == "shown" else "",
+                       "_blob": " ".join([cal.get("name") or "", cal.get("description_short") or ""] + hosts)})
+            out.append(ev)
+        cursor = body.get("next_cursor")
+        if not body.get("has_more") or not cursor:
+            break
+    return out
+
+
+SOURCES = {"Devpost": fetch_devpost, "Unstop": fetch_unstop, "Devfolio": fetch_devfolio, "Luma": fetch_luma}
 
 
 # ---------- filter and save ----------
@@ -175,8 +243,14 @@ def matches(ev: dict, s: dict, today: date) -> bool:
     if not ev["title"] or not ev["url"] or not ev["deadline"] or ev["deadline"] < today:
         return False
     where_ok = (s["online"] and ev["online"]) or any(c.lower() in ev["city"].lower() for c in s["cities"])
+    if ev["source"] == "Luma":
+        where_ok = True  # already searched around your location
     if not where_ok:
         return False
+    return topic_match(ev, s)
+
+
+def topic_match(ev: dict, s: dict) -> bool:
     if not s["topics"]:
         return True
     text = f"{ev['title']} {' '.join(ev['themes'])} {ev.get('_blob', '')}".lower()
@@ -184,6 +258,8 @@ def matches(ev: dict, s: dict, today: date) -> bool:
 
 
 def to_record(ev: dict) -> dict:
+    if ev["source"] == "Luma":
+        return luma_record(ev)
     where = "Online" if ev["online"] else ev["city"] or "In person"
     bits = [where, ev["source"]] + ([ev["organizer"]] if ev["organizer"] else []) + \
            ([f"prize {ev['prize']}"] if ev["prize"] else [])
@@ -206,6 +282,31 @@ def to_record(ev: dict) -> dict:
     }
 
 
+def luma_record(ev: dict) -> dict:
+    where = "Online" if ev["online"] else ev["city"] or "Chennai"
+    start, end = ev["starts"], ev.get("ends")
+    timing = f"{start:%a %d %b, %I:%M %p}".replace(" 0", " ") + (f" to {end:%I:%M %p}".replace(" 0", " ") if end else "")
+    bits = [where, timing] + ([ev["price"]] if ev.get("price") else []) + ([ev["organizer"]] if ev["organizer"] else [])
+    points = [f"Where: {where}", f"When: {timing}"] + ([f"Address: {ev['address']}"] if ev.get("address") else []) + \
+             ([f"Entry: {ev['price']}"] if ev.get("price") else []) + ([f"Host: {ev['organizer']}"] if ev["organizer"] else [])
+    return {
+        "id": ev["id"], "url": ev["url"], "source": "events_radar", "event_source": "Luma",
+        "topic": ev["title"][:80], "kind": "hackathon_or_event",
+        "summary": f"{ev['title']}: event on Luma, {timing}.", "tldr": " \u00b7 ".join(bits),
+        "lesson": [], "key_points": points, "items": [],
+        "steps": ["Open the Luma page and check the agenda", "RSVP (register) on Luma",
+                  "Add it to your calendar with the \U0001f4c5 button"],
+        "code": None, "why_it_works": "", "for_you": "", "done_for_you": {"title": "", "content": ""},
+        "flashcards": [], "action": "RSVP on Luma", "effort_minutes": 10,
+        "deadline": start.date().isoformat(), "deadline_source": "event day on Luma",
+        "starts": start.isoformat(timespec="minutes"), "ends": end.isoformat(timespec="minutes") if end else None,
+        "links_mentioned": [ev["url"]], "tags": ["event", "meetup", "luma"],
+        "caption": "", "transcript": "", "screen_text": "", "uploader": ev["organizer"] or "Luma",
+        "model": "events_radar", "engine": "events_radar",
+        "processed_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
 def run(today: date | None = None) -> tuple[list[dict], dict]:
     """Fetch all sources, return (new records saved, status per source). Never raises."""
     today = today or date.today()
@@ -216,22 +317,28 @@ def run(today: date | None = None) -> tuple[list[dict], dict]:
             events = fetch()
             kept = [e for e in events if matches(e, s, today)]
             status[name] = f"ok: {len(events)} open, {len(kept)} match you"
-            found += kept
+            for e in events:
+                e["_match"] = e in kept
+            # Luma: keep everything near you (for the weekend list); others: only matches
+            found += [e for e in events if e in kept or
+                      (name == "Luma" and e["title"] and e["deadline"] and e["deadline"] >= today)]
         except Exception as exc:
             status[name] = f"failed: {str(exc)[:120]}"
     new = []
     for ev in sorted(found, key=lambda e: e["deadline"]):
         path = RESULTS / f"{ev['id']}.json"
-        if path.exists() or len(new) >= s["max_new_per_run"]:
+        if path.exists():
             continue
         record = to_record(ev)
+        record["topic_match"] = ev["_match"]
         days = (ev["deadline"] - today).days
         record["urgency"] = "high" if days <= 3 else "medium" if days <= 14 else "low"
         record["radar"] = "new"        # not planned until you tap "Plan it"
         record["notified"] = True      # sent as one radar message, not one card each
         RESULTS.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        new.append(record)
+        if ev["_match"] and len(new) < s["max_new_per_run"]:
+            new.append(record)  # announced now; the rest still show in /events and /weekend
     STATUS.write_text(json.dumps({"at": datetime.now().isoformat(timespec="minutes"), "sources": status}, indent=2),
                       encoding="utf-8")
     return new, status
@@ -252,7 +359,7 @@ def where_of(r: dict) -> str:
     return r.get("key_points", ["Where: ?"])[0].removeprefix("Where: ")
 
 
-def digest(records: list[dict], title: str) -> tuple[str, list[list[dict]]]:
+def digest(records: list[dict], title: str, mark_match: bool = False) -> tuple[str, list[list[dict]]]:
     """Text plus button rows ({'text', 'callback_data'} dicts) for a list of radar events."""
     lines, rows = [title], []
     for i, r in enumerate(records, 1):
@@ -260,8 +367,16 @@ def digest(records: list[dict], title: str) -> tuple[str, list[list[dict]]]:
         days = (due - date.today()).days
         left = "today" if days == 0 else "1 day left" if days == 1 else f"{days} days left"
         star = " ⭐" if r.get("radar") == "interested" else ""
-        lines.append(f"\n{i}. {r['topic']}{star}\n   {where_of(r)} · {r['event_source']} · closes "
-                     f"{due:%d %b} ({left})")
+        if mark_match and r.get("topic_match"):
+            star += " 🎯"
+        if r.get("starts"):
+            st = datetime.fromisoformat(r["starts"])
+            price = next((k.removeprefix("Entry: ") for k in r.get("key_points", []) if k.startswith("Entry: ")), "")
+            when = f"{st:%a %d %b, %I:%M %p}".replace(" 0", " ")
+            info = f"{where_of(r)} · {when}" + (f" · {price}" if price else "")
+        else:
+            info = f"{where_of(r)} · {r['event_source']} · closes {due:%d %b} ({left})"
+        lines.append(f"\n{i}. {r['topic']}{star}\n   {info}")
         btns = [{"text": f"📖 {i}", "callback_data": f"notes:{r['id']}"}]
         if r.get("radar") != "interested":
             btns.append({"text": f"⭐ Plan {i}", "callback_data": f"evyes:{r['id']}"})
@@ -280,6 +395,16 @@ def open_events() -> list[dict]:
         if (r.get("deadline") or "") >= date.today().isoformat() and r.get("radar") != "dismissed":
             items.append(r)
     return sorted(items, key=lambda r: r["deadline"])
+
+
+def weekend_events(today: date | None = None) -> tuple[date, list[dict]]:
+    """Saved events on the coming Saturday and Sunday (this weekend if it's already Sat/Sun)."""
+    today = today or date.today()
+    sat = today + timedelta(days=(5 - today.weekday()) % 7) if today.weekday() != 6 else today - timedelta(days=1)
+    days = {sat.isoformat(), (sat + timedelta(days=1)).isoformat()}
+    items = [r for r in open_events() if r.get("starts") and r["starts"][:10] in days and r["starts"][:10] >= today.isoformat()]
+    # your topics first, then by time
+    return sat, sorted(items, key=lambda r: (not r.get("topic_match"), r["starts"]))
 
 
 def last_status() -> dict:

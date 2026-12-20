@@ -37,6 +37,17 @@ def calendar_file(record: dict, slot: dict | None) -> bytes | None:
         deadline = datetime.strptime(record.get("deadline") or "", "%Y-%m-%d").date()
     except ValueError:
         deadline = None
+    if record.get("starts"):  # a meetup: the event itself, at its real time
+        start = datetime.fromisoformat(record["starts"])
+        end = datetime.fromisoformat(record["ends"]) if record.get("ends") else start + timedelta(hours=2)
+        where = next((k.split(": ", 1)[1] for k in record.get("key_points", [])
+                      if k.startswith(("Address: ", "Where: "))), "")
+        events.append(["BEGIN:VEVENT", f"UID:{uuid.uuid4()}@reel-agent", f"DTSTAMP:{stamp}",
+                       f"DTSTART:{start:%Y%m%dT%H%M%S}", f"DTEND:{end:%Y%m%dT%H%M%S}",
+                       f"SUMMARY:{_ics_text(title)}", f"LOCATION:{_ics_text(where)}", f"DESCRIPTION:{desc}",
+                       "BEGIN:VALARM", "ACTION:DISPLAY", f"DESCRIPTION:{_ics_text(title)} in 2 hours",
+                       "TRIGGER:-PT2H", "END:VALARM", "END:VEVENT"])
+        deadline = None  # the event day is the deadline; one entry is enough
     if deadline:
         events.append(["BEGIN:VEVENT", f"UID:{uuid.uuid4()}@reel-agent", f"DTSTAMP:{stamp}",
                        f"DTSTART;VALUE=DATE:{deadline:%Y%m%d}", f"DTEND;VALUE=DATE:{deadline + timedelta(days=1):%Y%m%d}",

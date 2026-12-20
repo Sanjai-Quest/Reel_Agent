@@ -41,8 +41,9 @@ Code checks run on every result, whatever the model:
 | `/today` `/week` | the plan; a reminder arrives when each slot starts, plus a morning plan at 8 am |
 | Done / Later / Skip buttons | mark a reel done, push it to your next slot, or drop it from the plan |
 | 📅 / 🧪 / 🛡 under Full notes | calendar file for the deadline and slot, a Jupyter notebook from a coding reel, a domain-age and HTTPS check for sites a reel names |
-| `/events` | events radar: open hackathons from Devpost, Unstop and Devfolio that fit you (online or your cities, your topics), checked every morning at 9; ⭐ Plan fits one into your slots before it closes, ✖ hides it |
-| `/events check` `/events where online chennai` `/events topics ai, web` `/events status` | check now, change the filters, see what each site returned |
+| `/events` | events radar: open hackathons from Devpost, Unstop and Devfolio, plus Luma events near you, that fit you (online or your cities, your topics), checked every morning at 9; ⭐ Plan fits one into your slots before it closes, ✖ hides it |
+| `/weekend` | everything on Luma within 60 km of you this Saturday and Sunday (meetups, talks, workshops, free or paid), your topics marked 🎯; also sent every Friday at 6 pm |
+| `/events check` `/events where online chennai` `/events near chennai` `/events topics ai, web` `/events status` | check now, change the filters, see what each site returned |
 | `/me <a few lines about you>` | studies, projects, goals; used for the "For you" and "Done for you" parts |
 
 `python eval.py --compare` runs Gemini, Groq and the local model on the same reels and writes a
@@ -50,7 +51,7 @@ side-by-side report to `data/eval/` (`--no-local` to skip the slow one, `--limit
 `python eval.py --model gemini` (or `groq:...`, or an Ollama model) checks one engine against your ratings.
 
 The radar reads the sites' public listing pages, which aren't official APIs and can change. If one
-breaks, `/events status` shows which, and the others keep working. `EVENTS_TIME=0` in `.env` turns it off.
+breaks, `/events status` shows which, and the others keep working. `EVENTS_TIME=0` / `WEEKEND_TIME=0` in `.env` turn them off; `WEEKEND_TIME=sat 08:00` moves the weekend list.
 
 ## Setup (Windows)
 

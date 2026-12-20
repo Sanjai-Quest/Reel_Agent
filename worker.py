@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import wave
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -64,6 +64,7 @@ POLL_SECONDS = 20
 
 DIGEST_TIME = os.getenv("DIGEST_TIME", "08:00")   # morning plan message (sent once, before noon)
 EVENTS_TIME = os.getenv("EVENTS_TIME", "09:00")   # events radar check, once a day (0 = off)
+WEEKEND_TIME = os.getenv("WEEKEND_TIME", "fri 18:00")  # "this weekend in your city" list (0 = off)
 DATA = Path("data")
 INBOX = DATA / "inbox.jsonl"
 RESULTS = DATA / "results"
@@ -838,6 +839,12 @@ def send_reminders() -> None:
         lines = ["\u2600\ufe0f Today's plan"]
         lines += [f"\u2022 {planner.when(a['start'], now).split(' ', 1)[1]}: {a['title']} ({a['minutes']} min)"
                   for a in today] or ["\u2022 Nothing planned today. Enjoy the free time."]
+        going = [r for r in events.open_events() if r.get("radar") == "interested"
+                 and (r.get("starts") or "")[:10] == now.date().isoformat()]
+        if going:
+            lines += ["", "\U0001f5d3 Events you starred today:"] + [
+                f"\u2022 {datetime.fromisoformat(r['starts']):%I:%M %p}: {r['topic']} ({events.where_of(r)})"
+                .replace("\u2022 0", "\u2022 ") for r in going]
         if soon:
             lines += ["", "Deadlines coming up:"] + [f"\u2022 {a['title']}: due {a['deadline']}" for a in soon]
         if p["unplanned"]:
@@ -868,6 +875,35 @@ def check_events(force: bool = False) -> None:
     failed = [k for k, v in status.items() if v.startswith("failed")]
     if len(failed) == len(status):
         tg("sendMessage", {"text": "\u26a0\ufe0f Events radar couldn't reach any site today. Details: /events status"})
+
+
+def weekend_message(head: str) -> tuple[str, dict] | None:
+    sat, items = events.weekend_events()
+    if not items:
+        return None
+    text, rows = events.digest(items[:12], f"{head} ({sat:%d %b} and {sat + timedelta(days=1):%d %b}): "
+                                           f"{len(items)} event{'s' if len(items) != 1 else ''}", mark_match=True)
+    text += ("\n\n\U0001f3af = matches your topics. \u2b50 Plan = RSVP reminder before it, "
+             "and \U0001f4c5 under \U0001f4d6 adds it to your calendar.")
+    return text[:4000], {"inline_keyboard": rows}
+
+
+def check_weekend() -> None:
+    """Friday evening: what's on near you this Saturday and Sunday."""
+    if WEEKEND_TIME == "0":
+        return
+    day, _, at = WEEKEND_TIME.partition(" ")
+    days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    now = datetime.now()
+    key = f"weekend:{now.date().isoformat()}"
+    if days[now.weekday()] != day[:3].lower() or now.strftime("%H:%M") < (at or "18:00") \
+            or key in planner.load_reminded():
+        return
+    planner.mark_reminded(key)
+    events.run()  # fresh list first
+    msg = weekend_message("\U0001f5d3 This weekend near you")
+    if msg:
+        tg("sendMessage", {"text": msg[0], "reply_markup": msg[1], "disable_web_page_preview": True})
 
 
 MAX_TRIES = 3
@@ -901,6 +937,7 @@ def main() -> None:
             print(f"[reminders] {exc}")
         try:
             check_events()
+            check_weekend()
         except Exception as exc:
             print(f"[events] {exc}")
         time.sleep(POLL_SECONDS)

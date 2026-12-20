@@ -590,9 +590,11 @@ async def on_week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 EVENTS_HELP = ("/events  open hackathons that match you\n"
                "/events check  look for new ones now\n"
-               "/events where online chennai bangalore  (drop 'online' for in-person only)\n"
+               "/events where online chennai bangalore  hackathons: online and/or these cities\n"
+               "/events near chennai  Luma events around this city\n"
                "/events topics ai, ml, web, open innovation  (/events topics any = no filter)\n"
-               "/events status  what each site returned last time")
+               "/events status  what each site returned last time\n"
+               "/weekend  everything on Luma near you this Saturday and Sunday (sent every Friday 6 pm)")
 
 
 def markup(rows: list[list[dict]]) -> InlineKeyboardMarkup:
@@ -616,6 +618,15 @@ async def on_events(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         events.save_settings(settings)
         await update.message.reply_text("Saved.\n" + events.describe_settings(settings) + "\nRun /events check to look now.")
         return
+    if sub == "near":
+        city = rest.lower().strip()
+        if city not in events.CITY_POINTS:
+            await update.message.reply_text("Cities I know: " + ", ".join(sorted(events.CITY_POINTS)))
+            return
+        settings["lat"], settings["lng"] = events.CITY_POINTS[city]
+        events.save_settings(settings)
+        await update.message.reply_text("Saved.\n" + events.describe_settings(settings))
+        return
     if sub == "topics":
         topics = [t.strip().lower() for t in rest.split(",") if t.strip()]
         settings["topics"] = [] if topics in ([], ["any"]) else topics
@@ -628,7 +639,7 @@ async def on_events(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("\n".join(lines) + "\n\n" + events.describe_settings(settings))
         return
     if sub == "check":
-        await update.message.reply_text("\U0001f4e1 Checking Devpost, Unstop and Devfolio...")
+        await update.message.reply_text("\U0001f4e1 Checking Devpost, Unstop, Devfolio and Luma...")
         new, status = await asyncio.to_thread(events.run)
         ok = sum(not v.startswith("failed") for v in status.values())
         head = f"{len(new)} new event{'s' if len(new) != 1 else ''} ({ok}/{len(status)} sites answered)."
@@ -652,6 +663,22 @@ async def on_events(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                     reply_markup=markup(rows), disable_web_page_preview=True)
 
 
+async def on_weekend(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    await update.message.reply_text("\U0001f5d3 Looking at this weekend...")
+    await asyncio.to_thread(events.run)
+    sat, items = events.weekend_events()
+    if not items:
+        await update.message.reply_text(f"Nothing on Luma near you for {sat:%d}-{sat + timedelta(days=1):%d %b} yet. "
+                                        "Try again on Friday; most events are posted in the week before.")
+        return
+    text, rows = events.digest(items[:12], f"\U0001f5d3 This weekend ({sat:%d %b} and "
+                                           f"{sat + timedelta(days=1):%d %b}): {len(items)} events", mark_match=True)
+    await update.message.reply_text(text + "\n\n\U0001f3af = matches your topics. \u2b50 Plan = RSVP reminder.",
+                                    reply_markup=markup(rows), disable_web_page_preview=True)
+
+
 async def on_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/me <text> saves who you are (used for the 'For you' and 'Done for you' parts); /me alone shows it."""
     if update.effective_user.id != OWNER_ID:
@@ -672,7 +699,8 @@ async def set_menu(app: Application) -> None:
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
-        BotCommand("events", "Open hackathons that match you"),
+        BotCommand("events", "Open hackathons and events that match you"),
+        BotCommand("weekend", "What's on near you this Saturday and Sunday"),
         BotCommand("recent", "Latest processed reels"),
         BotCommand("kinds", "Browse reels by kind"),
         BotCommand("find", "Search saved reels, e.g. /find rag"),
@@ -692,6 +720,7 @@ def main() -> None:
     app.add_handler(CommandHandler("today", on_today))
     app.add_handler(CommandHandler("week", on_week))
     app.add_handler(CommandHandler("events", on_events))
+    app.add_handler(CommandHandler("weekend", on_weekend))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     print("Bot running. Send a reel link, or type words to search. Ctrl+C to stop.")
