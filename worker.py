@@ -55,6 +55,10 @@ GEMINI_TIMEOUT_S = 90       # free tier can be slow; past this, hand the reel to
 # which engine goes first when both keys are set: "groq" (fast, default) or "gemini" (watches the video)
 PRIMARY = os.getenv("PRIMARY", "groq").strip().lower()
 _gemini_blocked = ""        # set when Google refuses the key itself; Gemini is skipped until restart
+# CLOUD=1 (set on the Azure server): Groq only, no Ollama or local Whisper (too big for 1 GB RAM).
+# If Groq is down, the reel waits and is retried instead of falling back to a local model.
+CLOUD = os.getenv("CLOUD", "0") == "1"
+KEEP_VIDEOS = os.getenv("KEEP_VIDEOS", "0" if CLOUD else "1") == "1"
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
 SCREEN_WORDS = 15           # or this many words of on-screen text
 OCR_MAX_FRAMES = 8          # one frame every ~2 s, at most this many
@@ -299,6 +303,8 @@ def transcribe(video: Path, out_dir: Path) -> tuple[str, str]:
         try:
             return transcribe_groq(wav), "groq"
         except Exception as exc:
+            if CLOUD:
+                raise RuntimeError(f"Groq couldn't transcribe it ({str(exc)[:80]})")
             print(f"  groq whisper failed, using local: {exc}")
     return transcribe_local(wav), "local"
 
@@ -531,7 +537,9 @@ def classify(caption: str, uploader: str, transcript: str, frames: list[str], mo
         record, engine = ask_local(caption, uploader, transcript, frames, model, screen), model
     else:
         record = None
-        if GROQ_API_KEY and not frames:
+        if CLOUD:  # no local model on the server: Groq reads the text, errors go to the retry queue
+            record, engine = ask_groq(caption, uploader, transcript, screen=screen), f"groq:{GROQ_MODEL}"
+        elif GROQ_API_KEY and not frames:
             try:
                 record, engine = ask_groq(caption, uploader, transcript, screen=screen), f"groq:{GROQ_MODEL}"
             except Exception as exc:
@@ -739,12 +747,12 @@ def process(entry: dict) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             seconds = duration_of(video)
-            frames = extract_frames(video, seconds, tmp)
+            frames = [] if CLOUD else extract_frames(video, seconds, tmp)
             t_media = time.time()
             screen = screen_text(video, seconds, tmp, on_frame=bar.frame)
             t_ocr = time.time()
             bar.step_done(f"{len(screen.split())} words, {t_ocr - t_media:.0f} s",
-                          next_bar="via Groq" if GROQ_API_KEY else "on this laptop")
+                          next_bar="via Groq" if GROQ_API_KEY else "on this computer")
             transcript, heard_by = transcribe(video, tmp)
             t_whisper = time.time()
             if len(transcript.split()) >= TALKING_WORDS or len(screen.split()) >= SCREEN_WORDS:
@@ -791,6 +799,11 @@ def finish(record: dict, entry: dict, caption: str, uploader: str, seconds: floa
         print(f"  planning failed: {exc}")
     record["notified"] = notify(record, msg)
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not KEEP_VIDEOS:  # the server's disk is small; the notes keep everything that matters
+        try:
+            Path(entry["file"]).unlink(missing_ok=True)
+        except OSError:
+            pass
     print(f"[done] {rid}  {record['kind']}  {record['urgency']}  {record['processing_s']} s")
 
 
@@ -915,7 +928,10 @@ def main() -> None:
     online = (f"Gemini {GEMINI_MODELS[0]} first, Groq {GROQ_MODEL} as backup, " if gemini_first and GROQ_API_KEY
               else f"Gemini {GEMINI_MODELS[0]} first, " if gemini_first
               else f"Groq {GROQ_MODEL} first, " if GROQ_API_KEY else "")
-    print(f"Worker running: {online}local {LOCAL_MODEL} + whisper-{WHISPER_SIZE} otherwise. Ctrl+C to stop.")
+    if CLOUD:
+        print(f"Worker running (cloud): {online}no local models. Ctrl+C to stop.")
+    else:
+        print(f"Worker running: {online}local {LOCAL_MODEL} + whisper-{WHISPER_SIZE} otherwise. Ctrl+C to stop.")
     while True:
         for entry in pending():
             rid = entry["id"]

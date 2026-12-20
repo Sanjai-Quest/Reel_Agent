@@ -1,0 +1,16 @@
+[Unit]
+Description=Reel Agent (Telegram bot + worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__USER__
+WorkingDirectory=__APP__
+Environment=CLOUD=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__APP__/.venv/bin/python run_all.py
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

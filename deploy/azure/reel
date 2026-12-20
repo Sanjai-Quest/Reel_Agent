@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Shortcuts for the Reel Agent server.
+APP="$HOME/reel-agent"
+case "${1:-help}" in
+  status)
+    systemctl status reel-agent --no-pager -n 0
+    echo; free -h | head -2; echo; df -h / | tail -1
+    echo; echo "Last results:"; ls -t "$APP/data/results" 2>/dev/null | head -5 ;;
+  logs)
+    tail -n "${2:-40}" -f "$APP/data/logs/worker.log" "$APP/data/logs/bot.log" ;;
+  restart)
+    sudo systemctl restart reel-agent && echo "Restarted." ;;
+  stop)
+    sudo systemctl stop reel-agent && echo "Stopped (starts again on reboot; 'reel restart' to start now)." ;;
+  update)
+    bash "$APP/deploy/azure/setup.sh" ;;
+  *)
+    echo "reel status   is it running, memory, disk, latest results"
+    echo "reel logs     live log of the worker and bot (Ctrl+C to leave)"
+    echo "reel restart  restart after changing .env"
+    echo "reel update   get the latest code from GitHub and restart"
+    echo "reel stop     stop it" ;;
+esac

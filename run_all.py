@@ -74,7 +74,8 @@ def start(script: str) -> subprocess.Popen:
 def main() -> None:
     procs = {s: start(s) for s in SCRIPTS}
     restarts = {s: 0 for s in SCRIPTS}
-    telegram("Reel Agent is running. Share reels anytime.")
+    where = "on the server, 24/7" if os.getenv("CLOUD") == "1" else "on this laptop"
+    telegram(f"Reel Agent is running {where}. Share reels anytime.")
     try:
         while True:
             time.sleep(10)

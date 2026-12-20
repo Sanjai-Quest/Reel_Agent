@@ -79,3 +79,18 @@ GEMINI_MODEL=...       # optional, comma list of Gemini models to try in order
 
 Run in the background: `run_all.py` (started at login by a scheduled task), or
 `start.ps1` to watch the output. `stop.ps1` / `restart.ps1` after code changes.
+
+## Run it 24/7 on Azure (free with Azure for Students)
+
+The server runs the same code with `CLOUD=1`: Groq does all the AI work, no Ollama or local Whisper
+(the free VM has 1 GB of RAM), videos are deleted after processing, and if Groq is down a reel waits
+and is retried. Everything else (planner, reminders, events radar, Luma, buttons) works the same.
+
+1. Create an Ubuntu 24.04 VM (size B2ats v2, 64 GB Premium SSD, SSH key login, only port 22 open).
+2. From this folder on the laptop: `.\deploy\azure\send-to-server.ps1 -Ip <server ip>`
+   It stops the laptop copy, installs everything on the server, copies `.env`, cookies and your data,
+   and starts the `reel-agent` service.
+3. On the server: `reel status`, `reel logs`, `reel update` (pull new code and restart), `reel restart`.
+
+Files: `deploy/azure/setup.sh` (install or update, safe to re-run), `reel-agent.service` (systemd,
+restarts on crash and on reboot), `reel` (shortcuts), `send-to-server.ps1` (laptop → server move).
