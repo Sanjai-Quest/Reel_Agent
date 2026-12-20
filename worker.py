@@ -49,6 +49,7 @@ GEMINI_MODELS = [m.strip() for m in os.getenv(
     "GEMINI_MODEL", "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3-flash-preview").split(",") if m.strip()]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_MAX_MB = 15          # inline video limit we allow; bigger reels are shrunk first
+_gemini_blocked = ""        # set when Google refuses the key itself; Gemini is skipped until restart
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
 SCREEN_WORDS = 15           # or this many words of on-screen text
 OCR_MAX_FRAMES = 8          # one frame every ~2 s, at most this many
@@ -470,6 +471,10 @@ def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str
                     break
                 print(f"  gemini {model} rate limit, waiting 20 s")
                 time.sleep(20)
+            if r.status_code in (401, 403):
+                global _gemini_blocked
+                _gemini_blocked = r.text[:200]
+                raise RuntimeError(f"Gemini refused the key ({r.status_code}), skipping Gemini until restart: {r.text[:160]}")
             if r.ok:
                 data = r.json()
                 texts = [p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")]
@@ -686,7 +691,7 @@ def process(entry: dict) -> None:
     started = time.time()
     who = f" from {uploader}" if uploader else ""
 
-    if GEMINI_API_KEY:
+    if GEMINI_API_KEY and not _gemini_blocked:
         gbar = Progress(who, ["Sending the video to Gemini", "Gemini is watching and writing your notes"])
         try:
             gbar.step_done(f"{video.stat().st_size / 1e6:.1f} MB", next_bar="usually 10-30 s")
