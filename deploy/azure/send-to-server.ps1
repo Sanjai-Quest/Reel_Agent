@@ -32,14 +32,26 @@ if (-not $Key -or -not (Test-Path $Key)) { throw "Key file not found. Pass it wi
 
 Step "Locking the key file so ssh accepts it"
 New-Item -ItemType Directory -Force (Split-Path $safeKey) | Out-Null
-if ((Resolve-Path $Key).Path -ne $safeKey) { Copy-Item $Key $safeKey -Force }
+$src = (Resolve-Path $Key).Path
+if ($src -ne $safeKey) {
+    $content = [System.IO.File]::ReadAllBytes($src)
+    if (Test-Path $safeKey) {
+        icacls $safeKey /grant:r "$($env:USERNAME):F" | Out-Null   # make sure we may replace the old key
+        Remove-Item $safeKey -Force
+    }
+    [System.IO.File]::WriteAllBytes($safeKey, $content)
+}
 $Key = $safeKey
 $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$acl = New-Object System.Security.AccessControl.FileSecurity
-$acl.SetAccessRuleProtection($true, $false)   # drop every inherited and extra permission
-$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, "FullControl", "Allow")))
-Set-Acl -Path $Key -AclObject $acl
-Write-Host "Key saved at $Key (only $me can read it)."
+# no admin needed: drop inherited permissions, give only you access, then remove anyone else still listed
+icacls $Key /inheritance:r | Out-Null
+icacls $Key /grant:r "${me}:F" | Out-Null
+foreach ($rule in (Get-Acl $Key).Access) {
+    $who = $rule.IdentityReference.Value
+    if ($who -ne $me) { icacls $Key /remove:g "$who" | Out-Null; icacls $Key /remove:d "$who" | Out-Null }
+}
+$left = ((Get-Acl $Key).Access | ForEach-Object { $_.IdentityReference.Value }) -join ", "
+Write-Host "Key saved at $Key (access: $left)."
 $ssh = @("-i", $Key, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20")
 
 Step "Testing the connection"
