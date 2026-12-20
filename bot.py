@@ -322,6 +322,11 @@ def notes_text(r: dict) -> str:
     out = [f"\U0001f4d6 {r.get('topic', '')}"]
     if r.get("tldr"):
         out.append(f"\U0001f4a1 {r['tldr']}")
+    ask = r.get("comment_ask") or (None if radar else actions.comment_ask(r))
+    if ask:
+        out.append(actions.comment_line(ask))
+        for f in r.get("found_elsewhere") or []:
+            out.append(f"   \U0001f50e {f['what']} ({f['match']}): {f['url']}")
     if r.get("lesson"):
         out += ["", "THE IDEA (from the reel)"] + [f"{i}. {p}" for i, p in enumerate(r["lesson"], 1)]
     elif r.get("summary"):
@@ -367,6 +372,10 @@ def notes_buttons(r: dict) -> InlineKeyboardMarkup | None:
         acts.append(InlineKeyboardButton("\U0001f6e1 Check sites", callback_data=f"site:{r['id']}"))
     if acts:
         rows.append(acts)
+    ask = r.get("comment_ask") or (None if r.get("source") == "events_radar" else actions.comment_ask(r))
+    if ask and str(r.get("url", "")).startswith("http"):
+        rows.append([InlineKeyboardButton("\U0001f4ac Open reel", url=r["url"]),
+                     InlineKeyboardButton("\U0001f50e Find it elsewhere", callback_data=f"find:{r['id']}")])
     if r.get("source") == "events_radar" and r.get("radar") == "interested":
         rows.append([InlineKeyboardButton("\U0001f4dd Registration kit", callback_data=f"kit:{r['id']}")])
     for other in related(r):
@@ -514,6 +523,37 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Unplanned. It's still in /events.")
         await query.message.reply_text(f"\u21a9\ufe0f Unplanned: {record.get('topic', '')}. "
                                        "Tap \u2b50 Plan in /events to add it back.")
+        return
+    if action == "find":
+        ask = record.get("comment_ask") or actions.comment_ask(record)
+        if not ask:
+            await query.answer("This reel doesn't ask for a comment keyword.")
+            return
+        await query.answer("Searching the web, up to a minute...")
+        try:
+            found = await asyncio.to_thread(actions.find_elsewhere, record, ask)
+        except Exception as exc:
+            await query.message.reply_text(f"\U0001f50e Couldn't search: {str(exc)[:200]}\n\n"
+                                           f"{actions.comment_line(ask)}",
+                                           reply_markup=InlineKeyboardMarkup(
+                                               [[InlineKeyboardButton("\U0001f4ac Open reel", url=record["url"])]]))
+            return
+        record["comment_ask"], record["found_elsewhere"] = ask, found
+        (RESULTS / f"{rid}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not found:
+            text = (f"\U0001f50e Nothing public found for \"{record.get('topic', '')}\". "
+                    "This one seems to be DM-only.\n\n" + actions.comment_line(ask) +
+                    "\nIt takes 10 seconds: tap below, comment the word, check your Instagram DMs.")
+        else:
+            lines = [f"\U0001f50e Found without commenting ({len(found)}), every link checked to open:"]
+            for i, f in enumerate(found, 1):
+                lines.append(f"\n{i}. {f['what']}\n   {f['match']}: {f['url']}")
+            lines.append("\n\"same\" = matches the reel's description; \"probably same\" / \"related\" = "
+                         "worth a look, may differ. If none is it: " + actions.comment_line(ask)[2:])
+            text = "\n".join(lines)
+        await query.message.reply_text(text[:4000], disable_web_page_preview=True,
+                                       reply_markup=InlineKeyboardMarkup(
+                                           [[InlineKeyboardButton("\U0001f4ac Open reel", url=record["url"])]]))
         return
     if action == "kit":
         await query.answer("Writing your kit, about 10 seconds...")

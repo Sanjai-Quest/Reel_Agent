@@ -265,3 +265,87 @@ def kit_html(record: dict, kit: dict) -> str:
     if "[fill in" in " ".join([kit["short_bio"], kit["why_join"], kit["skills"]]):
         out += ["", "Some parts say [fill in]. Tell me more with /me and tap the kit again for a better one."]
     return "\n".join(out)[:4000]
+
+
+# ---------- 5. "comment PDF to get it" reels ----------
+
+_Q = "[\"\u201c\u201d'\u2018\u2019]"
+_ASK_PATTERNS = [
+    ("comment", re.compile(rf"\bcomment(?:\s+(?:the\s+word|below|down|with|it))?\s*[:\-]?\s*({_Q}?)([A-Za-z0-9#]{{2,20}})\1?", re.I)),
+    ("comment", re.compile(rf"\b(?:type|drop|write|leave|say)\s+({_Q}?)([A-Za-z0-9]{{2,20}})\1?\s+(?:in|below|down)\s+(?:the\s+)?comments?", re.I)),
+    ("dm", re.compile(rf"\b(?:dm|message)\s+me\s+({_Q}?)([A-Za-z0-9]{{2,20}})\1?", re.I)),
+]
+_NOT_KEYWORDS = {"below", "down", "your", "the", "and", "for", "if", "with", "this", "that", "what", "which", "me",
+                 "on", "here", "now", "yes", "it", "to", "a", "an", "us", "in", "my", "any", "below:", "let"}
+_DELIVERY = re.compile(r"\b(send|sent|dm|inbox|get|link|pdf|free|guide|resource|notes|roadmap|template|list|access)\b", re.I)
+
+
+def comment_ask(record: dict) -> dict | None:
+    """{'mode': 'comment'|'dm', 'keyword': 'PDF'} if the reel asks you to comment/DM a word to receive something."""
+    for text in (record.get("caption") or "", record.get("screen_text") or "", record.get("transcript") or ""):
+        for mode, pattern in _ASK_PATTERNS:
+            for m in pattern.finditer(text):
+                quoted, word = m.group(1), m.group(2).strip("#")
+                if word.lower() in _NOT_KEYWORDS:
+                    continue
+                around = text[max(0, m.start() - 80): m.end() + 120]
+                if quoted or word.isupper() or mode == "dm" or _DELIVERY.search(around):
+                    return {"mode": mode, "keyword": word.upper() if len(word) <= 12 else word}
+    return None
+
+
+def comment_line(ask: dict) -> str:
+    if ask["mode"] == "dm":
+        return f"\U0001f511 DM \"{ask['keyword']}\" to the creator to get it"
+    return f"\U0001f511 Comment \"{ask['keyword']}\" on the reel to get it (their bot DMs it to you)"
+
+
+FIND_PROMPT = """An Instagram reel offers a resource that viewers only get by commenting or DMing a keyword.
+Find a public place to get the same resource WITHOUT commenting: the creator's website, link-in-bio page
+(Linktree, Beacons, Stan, bio.link), GitHub, Gumroad (free), Notion, Google Drive, or a blog post with the same content.
+
+Reel creator: {uploader}
+Reel caption: {caption}
+What the reel is about: {topic} - {summary}
+Keyword they ask for: {keyword}
+
+Search the web. Then answer with up to 4 lines, each exactly in this form:
+URL | what it is | same / probably same / related
+Only include URLs you actually found in search results. If you found nothing reliable, answer exactly: NONE"""
+
+
+def find_elsewhere(record: dict, ask: dict) -> list[dict]:
+    """Groq Compound searches the web; every URL is then opened to make sure it exists."""
+    if not GROQ_API_KEY:
+        raise RuntimeError("needs GROQ_API_KEY in .env")
+    prompt = FIND_PROMPT.format(uploader=record.get("uploader") or "?", caption=(record.get("caption") or "")[:600],
+                                topic=record.get("topic", ""), summary=record.get("summary", ""),
+                                keyword=ask["keyword"])
+    body = {"model": os.getenv("GROQ_SEARCH_MODEL", "groq/compound-mini"),
+            "messages": [{"role": "user", "content": prompt}], "temperature": 0,
+            "compound_custom": {"tools": {"enabled_tools": ["web_search", "visit_website"]}}}
+    r = requests.post(f"{GROQ_URL}/chat/completions", headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                      json=body, timeout=120)
+    if r.status_code == 429:
+        raise RuntimeError("Groq's web-search limit is used up for now. Try later, or use the comment route.")
+    if not r.ok:
+        raise RuntimeError(f"Groq {r.status_code}: {r.text[:150]}")
+    answer = r.json()["choices"][0]["message"].get("content") or ""
+    found = []
+    for line in answer.splitlines():
+        m = re.search(r"(https?://[^\s|)>\]]+)\s*\|\s*([^|]+?)\s*\|\s*(same|probably same|related)", line, re.I)
+        if not m:
+            continue
+        url = m.group(1).rstrip(".,")
+        if "instagram.com" in url or any(f["url"] == url for f in found):
+            continue
+        try:
+            check = requests.get(url, timeout=12, allow_redirects=True, stream=True,
+                                 headers={"User-Agent": "Mozilla/5.0"})
+            ok = check.status_code < 400
+            check.close()
+        except requests.RequestException:
+            ok = False
+        if ok:
+            found.append({"url": url, "what": m.group(2).strip()[:120], "match": m.group(3).lower()})
+    return found[:4]

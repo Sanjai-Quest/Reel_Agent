@@ -28,6 +28,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+import actions
 import events
 import planner
 import requests
@@ -647,6 +648,8 @@ def result_text(record: dict) -> str:
     lines.append(f"Do: {record['action']} (~{record['effort_minutes']} min)")
     if record.get("deadline"):
         lines.append(f"Deadline: {record['deadline']}  (\"{record['deadline_source']}\")")
+    if record.get("comment_ask"):
+        lines.append(actions.comment_line(record["comment_ask"]))
     extras = []
     if record.get("lesson"):
         extras.append("lesson")
@@ -680,6 +683,9 @@ def notify(record: dict, message_id: int | None = None) -> bool:
     rows = []
     if any(record.get(k) for k in ("lesson", "key_points", "items", "steps", "code", "for_you")):
         rows.append([{"text": "\U0001f4d6 Full notes", "callback_data": f"notes:{record['id']}"}])
+    if record.get("comment_ask") and str(record.get("url", "")).startswith("http"):
+        rows.append([{"text": "\U0001f4ac Open reel", "url": record["url"]},
+                     {"text": "\U0001f50e Find it elsewhere", "callback_data": f"find:{record['id']}"}])
     if record.get("kind") not in planner.NOT_PLANNED_KINDS:
         rows.append([
             {"text": "\u2705 Done", "callback_data": f"done:{record['id']}"},
@@ -785,6 +791,12 @@ def finish(record: dict, entry: dict, caption: str, uploader: str, seconds: floa
         "processing_s": round(time.time() - started, 1),
     })
     record["urgency"] = urgency(record)
+    ask = actions.comment_ask(record)
+    if ask:
+        record["comment_ask"] = ask
+        if (record.get("action") or "").lower().startswith(("none", "no action", "watch")) or not record.get("action"):
+            record["action"] = (f'DM "{ask["keyword"]}" to the creator' if ask["mode"] == "dm"
+                                else f'Comment "{ask["keyword"]}" on the reel')
     path = RESULTS / f"{rid}.json"
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
