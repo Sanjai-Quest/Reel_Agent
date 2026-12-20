@@ -28,6 +28,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
+import events
 import planner
 import requests
 from dotenv import load_dotenv
@@ -62,6 +63,7 @@ OCR_BUDGET_S = 40           # stop reading the screen after this long, keep what
 POLL_SECONDS = 20
 
 DIGEST_TIME = os.getenv("DIGEST_TIME", "08:00")   # morning plan message (sent once, before noon)
+EVENTS_TIME = os.getenv("EVENTS_TIME", "09:00")   # events radar check, once a day (0 = off)
 DATA = Path("data")
 INBOX = DATA / "inbox.jsonl"
 RESULTS = DATA / "results"
@@ -847,6 +849,27 @@ def send_reminders() -> None:
             planner.mark_reminded(digest_key)
 
 
+def check_events(force: bool = False) -> None:
+    """Once a day after EVENTS_TIME (or when the laptop wakes later), look for new hackathons."""
+    if EVENTS_TIME == "0":
+        return
+    now = datetime.now()
+    key = f"events:{now.date().isoformat()}"
+    if not force and (now.strftime("%H:%M") < EVENTS_TIME or key in planner.load_reminded()):
+        return
+    planner.mark_reminded(key)  # one try per day, even if a site is down
+    new, status = events.run()
+    print(f"[events] {len(new)} new | " + " | ".join(f"{k} {v}" for k, v in status.items()))
+    if new:
+        text, rows = events.digest(new, f"\U0001f4e1 Events radar: {len(new)} new for you")
+        text += "\n\n\u2b50 Plan = fit it into your slots before it closes. \u2716 = not interested. /events for all."
+        tg("sendMessage", {"text": text, "reply_markup": {"inline_keyboard": rows},
+                           "disable_web_page_preview": True})
+    failed = [k for k, v in status.items() if v.startswith("failed")]
+    if len(failed) == len(status):
+        tg("sendMessage", {"text": "\u26a0\ufe0f Events radar couldn't reach any site today. Details: /events status"})
+
+
 MAX_TRIES = 3
 _failures: dict[str, int] = {}
 
@@ -876,6 +899,10 @@ def main() -> None:
             send_reminders()
         except Exception as exc:
             print(f"[reminders] {exc}")
+        try:
+            check_events()
+        except Exception as exc:
+            print(f"[events] {exc}")
         time.sleep(POLL_SECONDS)
 
 

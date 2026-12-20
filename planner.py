@@ -189,6 +189,8 @@ def open_tasks() -> list[dict]:
             continue
         if r.get("urgency") == "expired":
             continue
+        if r.get("radar") in ("new", "dismissed"):
+            continue  # radar events are planned only after you tap "Plan it"
         r = dict(r)
         r["_not_before"] = datetime.fromisoformat(state["not_before"]) if state.get("not_before") else None
         out.append(r)

@@ -22,6 +22,7 @@ import requests
 import io
 
 import actions
+import events
 import planner
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
@@ -311,6 +312,8 @@ def related(r: dict, limit: int = 3) -> list[dict]:
 
 def notes_text(r: dict) -> str:
     """Everything needed so you never have to rewatch the reel."""
+    radar = r.get("source") == "events_radar"
+    src = "from the listing" if radar else "from the reel"
     out = [f"\U0001f4d6 {r.get('topic', '')}"]
     if r.get("tldr"):
         out.append(f"\U0001f4a1 {r['tldr']}")
@@ -319,7 +322,7 @@ def notes_text(r: dict) -> str:
     elif r.get("summary"):
         out += ["", r["summary"]]
     if r.get("key_points"):
-        out += ["", "FACTS (from the reel)"] + [f"\u2022 {p}" for p in r["key_points"]]
+        out += ["", f"FACTS ({src})"] + [f"\u2022 {p}" for p in r["key_points"]]
     if r.get("items"):
         out += ["", "LISTED IN THE REEL"] + [f"{i}. {it['name']}: {it['detail']}" for i, it in enumerate(r["items"], 1)]
     if r.get("steps"):
@@ -333,7 +336,7 @@ def notes_text(r: dict) -> str:
     out += ["", f"\u27a1\ufe0f Do: {r.get('action', '')}"]
     if r.get("deadline"):
         out.append(f"Deadline: {r['deadline']} (\"{r.get('deadline_source', '')}\")")
-    if r.get("links_mentioned"):
+    if r.get("links_mentioned") and not radar:
         out.append("Named in the reel: " + ", ".join(r["links_mentioned"]))
     out.append(f"\U0001f517 {r.get('url', '')}")
     text = "\n".join(out)
@@ -432,6 +435,19 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Checking, a few seconds...")
         report = await asyncio.to_thread(actions.check_sites, record)
         await query.message.reply_text(report, disable_web_page_preview=True)
+        return
+    if action in ("evyes", "evno"):
+        if action == "evno":
+            events.set_radar(rid, "dismissed")
+            planner.set_task(rid, "skipped")
+            await query.answer("Dismissed.")
+            return
+        events.set_radar(rid, "interested")
+        planner.set_task(rid, "todo")
+        slot = planner.slot_of(rid)
+        where = (f"{planner.when(slot['start'])} ({slot['minutes']} min)" if slot
+                 else "no free slot before it closes (add time with /slots)")
+        await query.answer(f"Planned: {where}"[:190], show_alert=True)
         return
     if action in ("done", "later", "skip"):
         title = record.get("topic", rid)
@@ -572,6 +588,70 @@ async def on_week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(lines)[:4000])
 
 
+EVENTS_HELP = ("/events  open hackathons that match you\n"
+               "/events check  look for new ones now\n"
+               "/events where online chennai bangalore  (drop 'online' for in-person only)\n"
+               "/events topics ai, ml, web, open innovation  (/events topics any = no filter)\n"
+               "/events status  what each site returned last time")
+
+
+def markup(rows: list[list[dict]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(b["text"], callback_data=b["callback_data"]) for b in row]
+                                 for row in rows])
+
+
+async def on_events(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    sub, _, rest = update.message.text.partition(" ")[2].strip().partition(" ")
+    sub, rest = sub.lower(), rest.strip()
+    settings = events.load_settings()
+    if sub == "where":
+        words = [w.strip(",").lower() for w in rest.split() if w.strip(",")]
+        if not words:
+            await update.message.reply_text(events.describe_settings(settings) + "\n\n" + EVENTS_HELP)
+            return
+        settings["online"] = "online" in words
+        settings["cities"] = [w for w in words if w != "online"]
+        events.save_settings(settings)
+        await update.message.reply_text("Saved.\n" + events.describe_settings(settings) + "\nRun /events check to look now.")
+        return
+    if sub == "topics":
+        topics = [t.strip().lower() for t in rest.split(",") if t.strip()]
+        settings["topics"] = [] if topics in ([], ["any"]) else topics
+        events.save_settings(settings)
+        await update.message.reply_text("Saved.\n" + events.describe_settings(settings))
+        return
+    if sub == "status":
+        st = events.last_status()
+        lines = [f"Last check: {st.get('at', 'never')}"] + [f"\u2022 {k}: {v}" for k, v in st.get("sources", {}).items()]
+        await update.message.reply_text("\n".join(lines) + "\n\n" + events.describe_settings(settings))
+        return
+    if sub == "check":
+        await update.message.reply_text("\U0001f4e1 Checking Devpost, Unstop and Devfolio...")
+        new, status = await asyncio.to_thread(events.run)
+        ok = sum(not v.startswith("failed") for v in status.values())
+        head = f"{len(new)} new event{'s' if len(new) != 1 else ''} ({ok}/{len(status)} sites answered)."
+        if not new:
+            await update.message.reply_text(head + " Nothing new that matches you. /events shows what's open, "
+                                            "/events status shows details.")
+            return
+        text, rows = events.digest(new, "\U0001f4e1 " + head)
+        await update.message.reply_text(text, reply_markup=markup(rows), disable_web_page_preview=True)
+        return
+    if sub:
+        await update.message.reply_text(EVENTS_HELP)
+        return
+    items = events.open_events()
+    if not items:
+        await update.message.reply_text("No open events saved yet. /events check looks now.\n\n"
+                                        + events.describe_settings(settings) + "\n\n" + EVENTS_HELP)
+        return
+    text, rows = events.digest(items[:10], f"\U0001f4e1 Open events ({len(items)}), closing soonest first:")
+    await update.message.reply_text(text + "\n\n\u2b50 = planned. /events help for settings.",
+                                    reply_markup=markup(rows), disable_web_page_preview=True)
+
+
 async def on_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/me <text> saves who you are (used for the 'For you' and 'Done for you' parts); /me alone shows it."""
     if update.effective_user.id != OWNER_ID:
@@ -592,6 +672,7 @@ async def set_menu(app: Application) -> None:
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
+        BotCommand("events", "Open hackathons that match you"),
         BotCommand("recent", "Latest processed reels"),
         BotCommand("kinds", "Browse reels by kind"),
         BotCommand("find", "Search saved reels, e.g. /find rag"),
@@ -610,6 +691,7 @@ def main() -> None:
     app.add_handler(CommandHandler("slots", on_slots))
     app.add_handler(CommandHandler("today", on_today))
     app.add_handler(CommandHandler("week", on_week))
+    app.add_handler(CommandHandler("events", on_events))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     print("Bot running. Send a reel link, or type words to search. Ctrl+C to stop.")
