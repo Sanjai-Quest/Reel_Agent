@@ -19,9 +19,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+import io
+
+import actions
 import planner
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 from yt_dlp import YoutubeDL
@@ -347,6 +350,15 @@ def notes_buttons(r: dict) -> InlineKeyboardMarkup | None:
         extra.append(InlineKeyboardButton("\U0001f9e0 Quiz me", callback_data=f"quiz:{r['id']}:0"))
     if extra:
         rows.append(extra)
+    acts = []
+    if r.get("deadline") or planner.slot_of(r["id"]):
+        acts.append(InlineKeyboardButton("\U0001f4c5 Add to calendar", callback_data=f"ics:{r['id']}"))
+    if r.get("code") or (r.get("steps") and r.get("kind") in ("coding_tutorial", "tool_or_repo", "concept_explainer")):
+        acts.append(InlineKeyboardButton("\U0001f9ea Notebook", callback_data=f"nb:{r['id']}"))
+    if actions.domains_in(r) or r.get("links_mentioned"):
+        acts.append(InlineKeyboardButton("\U0001f6e1 Check sites", callback_data=f"site:{r['id']}"))
+    if acts:
+        rows.append(acts)
     for other in related(r):
         rows.append([InlineKeyboardButton(f"\U0001f517 Related: {button_label(other)}"[:64], url=other["url"])])
     return InlineKeyboardMarkup(rows) if rows else None
@@ -393,6 +405,33 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             nxt = [[InlineKeyboardButton("Next question", callback_data=f"quiz:{rid}:{n + 1}")]] if n + 1 < len(cards) else []
             await query.edit_message_text(f"\U0001f9e0 Q{n + 1}/{len(cards)}: {cards[n]['q']}\n\nA: {cards[n]['a']}",
                                           reply_markup=InlineKeyboardMarkup(nxt) if nxt else None)
+        return
+    if action == "ics":
+        data = actions.calendar_file(record, planner.slot_of(rid))
+        if not data:
+            await query.answer("No deadline or planned slot to add.")
+            return
+        await query.answer()
+        await query.message.reply_document(
+            InputFile(io.BytesIO(data), filename=f"{re.sub(r'[^A-Za-z0-9]+', '_', record.get('topic', rid))[:40]}.ics"),
+            caption="Open this file on your phone to add it to your calendar.")
+        return
+    if action == "nb":
+        await query.answer("Writing the notebook, a few seconds...")
+        try:
+            data, name = await asyncio.to_thread(actions.make_notebook, record)
+        except Exception as exc:
+            await query.message.reply_text(f"Couldn't make the notebook: {str(exc)[:200]}")
+            return
+        await query.message.reply_document(
+            InputFile(io.BytesIO(data), filename=name),
+            caption="Built from the reel's code and steps. Lines marked '# added' weren't in the reel. "
+                    "Read it before running; open it in VS Code, Jupyter or Google Colab.")
+        return
+    if action == "site":
+        await query.answer("Checking, a few seconds...")
+        report = await asyncio.to_thread(actions.check_sites, record)
+        await query.message.reply_text(report, disable_web_page_preview=True)
         return
     if action in ("done", "later", "skip"):
         title = record.get("topic", rid)
