@@ -46,10 +46,6 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_WHISPER = os.getenv("GROQ_WHISPER", "whisper-large-v3-turbo")
 GROQ_URL = "https://api.groq.com/openai/v1"
-# backup engine when Groq is rate-limited or down: GitHub Models (free, rate-limited, token with Models: read)
-GITHUB_MODELS_TOKEN = os.getenv("GITHUB_MODELS_TOKEN", "")
-GITHUB_MODEL = os.getenv("GITHUB_MODEL", "openai/gpt-4.1-mini")
-GITHUB_URL = "https://models.github.ai/inference/chat/completions"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 # tried in order until one works on your key (model names change often; override in .env)
 GEMINI_MODELS = [m.strip() for m in os.getenv(
@@ -351,33 +347,6 @@ def ask_groq(caption: str, uploader: str, transcript: str, model: str = GROQ_MOD
     return json.loads(r.json()["choices"][0]["message"]["content"])
 
 
-def ask_github(caption: str, uploader: str, transcript: str, screen: str = "", model: str = GITHUB_MODEL) -> dict:
-    """Same prompt and schema as Groq, on GitHub Models. Its per-request token limit is small,
-    so a long transcript is trimmed (the start of a reel carries most of the point)."""
-    if not GITHUB_MODELS_TOKEN:
-        raise RuntimeError("no GITHUB_MODELS_TOKEN")
-    headers = {"Authorization": f"Bearer {GITHUB_MODELS_TOKEN}", "Content-Type": "application/json",
-               "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
-    fmt = {"type": "json_schema", "json_schema": {"name": "reel", "strict": True, "schema": SCHEMA}}
-    limit = 6000   # build_prompt already caps the transcript at 6000 characters
-    for attempt in range(3):
-        prompt = build_prompt(caption[:1500], uploader, transcript[:limit], screen[:limit // 2])
-        body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0,
-                "response_format": fmt}
-        r = requests.post(GITHUB_URL, headers=headers, json=body, timeout=90)
-        if r.ok:
-            return json.loads(r.json()["choices"][0]["message"]["content"])
-        text = r.text.lower()
-        if r.status_code == 413 or "tokens" in text and ("limit" in text or "too large" in text):
-            limit //= 2   # over the per-request token cap: send less and try again
-            continue
-        if r.status_code == 400 and "response_format" in text:
-            fmt = {"type": "json_object"}   # model without strict schemas: plain JSON, checks run after
-            continue
-        break
-    raise RuntimeError(f"GitHub Models {r.status_code}: {r.text[:200]}")
-
-
 def ask_local(caption: str, uploader: str, transcript: str, frames: list[str], model: str = LOCAL_MODEL,
               screen: str = "") -> dict:
     prompt = build_prompt(caption, uploader, transcript, screen)
@@ -569,21 +538,13 @@ def classify(caption: str, uploader: str, transcript: str, frames: list[str], mo
         record, engine = ask_local(caption, uploader, transcript, frames, model, screen), model
     else:
         record = None
-        if GROQ_API_KEY and (CLOUD or not frames):
+        if CLOUD:  # no local model on the server: Groq reads the text, errors go to the retry queue
+            record, engine = ask_groq(caption, uploader, transcript, screen=screen), f"groq:{GROQ_MODEL}"
+        elif GROQ_API_KEY and not frames:
             try:
                 record, engine = ask_groq(caption, uploader, transcript, screen=screen), f"groq:{GROQ_MODEL}"
             except Exception as exc:
-                print(f"  groq failed: {str(exc)[:150]}")
-                if not GITHUB_MODELS_TOKEN and CLOUD:
-                    raise
-        if record is None and GITHUB_MODELS_TOKEN:
-            try:
-                record, engine = ask_github(caption, uploader, transcript, screen), f"github:{GITHUB_MODEL}"
-                print("  used GitHub Models (backup)")
-            except Exception as exc:
-                print(f"  github models failed: {str(exc)[:150]}")
-                if CLOUD:
-                    raise  # no local model on the server: the reel waits and is retried
+                print(f"  groq failed, using local: {exc}")
         if record is None:
             record, engine = ask_local(caption, uploader, transcript, frames, screen=screen), LOCAL_MODEL
     text = f"{caption}\n{transcript}\n{screen}"
@@ -711,8 +672,7 @@ def result_text(record: dict) -> str:
     elif record.get("plan_note"):
         lines.append(f"\U0001f4c5 {record['plan_note']}")
     model = str(record.get("model", ""))
-    engine = ("Gemini" if model.startswith("gemini") else "Groq" if model.startswith("groq")
-              else "GitHub Models" if model.startswith("github") else "local")
+    engine = "Gemini" if model.startswith("gemini") else "Groq" if model.startswith("groq") else "local"
     if record.get("processing_s"):
         lines.append(f"\u23f1 {record['processing_s']:.0f} s ({engine})")
     return "\n".join(lines)
@@ -1016,8 +976,7 @@ def main() -> None:
               else f"Gemini {GEMINI_MODELS[0]} first, " if gemini_first
               else f"Groq {GROQ_MODEL} first, " if GROQ_API_KEY else "")
     if CLOUD:
-        backup = f", GitHub Models {GITHUB_MODEL} as backup" if GITHUB_MODELS_TOKEN else ""
-        print(f"Worker running (cloud): {online}no local models{backup}. Ctrl+C to stop.")
+        print(f"Worker running (cloud): {online}no local models. Ctrl+C to stop.")
     else:
         print(f"Worker running: {online}local {LOCAL_MODEL} + whisper-{WHISPER_SIZE} otherwise. Ctrl+C to stop.")
     while True:
