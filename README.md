@@ -83,6 +83,13 @@ GEMINI_MODEL=...       # optional, comma list of Gemini models to try in order
 Run in the background: `run_all.py` (started at login by a scheduled task), or
 `start.ps1` to watch the output. `stop.ps1` / `restart.ps1` after code changes.
 
+## Backup engine: GitHub Models
+
+If Groq is rate-limited or down, the worker tries GitHub Models before making a reel wait
+(free with any GitHub account; limits depend on your Copilot plan). Put a fine-grained token with
+**Models: read-only** in `.env` as `GITHUB_MODELS_TOKEN`. `GITHUB_MODEL` picks the model
+(default `openai/gpt-4.1-mini`). Long transcripts are trimmed to fit its per-request token limit.
+
 ## First impressions
 
 - Before anyone presses Start, Telegram shows the bot's description ("What can this bot do?"), set by the bot itself.
