@@ -79,7 +79,7 @@ download_lock = asyncio.Lock()
 def log(entry: dict) -> None:
     entry["at"] = datetime.now(timezone.utc).isoformat()
     with INBOX.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.write(json.dumps(entry) + "\n")  # ascii-escaped: no raw \u2028 in the queue file
 
 
 def download(url: str) -> dict:
@@ -314,7 +314,7 @@ def save_label(rid: str, predicted: str, label: str) -> None:
 def latest_labels() -> dict:
     labels = {}
     if LABELS.exists():
-        for line in LABELS.read_text(encoding="utf-8").splitlines():
+        for line in LABELS.read_text(encoding="utf-8").split("\n"):
             try:
                 entry = json.loads(line)
                 labels[entry["id"]] = entry   # a later correction replaces an earlier one

@@ -707,7 +707,7 @@ def pending() -> list[dict]:
     if not INBOX.exists():
         return []
     items, seen = [], set()
-    for line in INBOX.read_text(encoding="utf-8").splitlines():
+    for line in INBOX.read_text(encoding="utf-8").split("\n"):  # not splitlines(): captions can hold \u2028
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:

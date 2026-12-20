@@ -31,7 +31,7 @@ GROQ_DEFAULT = f"groq:{worker.GROQ_MODEL}"
 def latest_labels() -> dict:
     labels = {}
     if LABELS.exists():
-        for line in LABELS.read_text(encoding="utf-8").splitlines():
+        for line in LABELS.read_text(encoding="utf-8").split("\n"):
             try:
                 entry = json.loads(line)
                 labels[entry["id"]] = entry
