@@ -46,7 +46,7 @@ GROQ_URL = "https://api.groq.com/openai/v1"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 # tried in order until one works on your key (model names change often; override in .env)
 GEMINI_MODELS = [m.strip() for m in os.getenv(
-    "GEMINI_MODEL", "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3-flash-preview").split(",") if m.strip()]
+    "GEMINI_MODEL", "gemini-3.6-flash,gemini-3.5-flash,gemini-flash-latest,gemini-3.5-flash-lite").split(",") if m.strip()]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_MAX_MB = 15          # inline video limit we allow; bigger reels are shrunk first
 _gemini_blocked = ""        # set when Google refuses the key itself; Gemini is skipped until restart
@@ -467,8 +467,8 @@ def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str
             for attempt in range(2):
                 r = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": GEMINI_API_KEY},
                                   json=body, timeout=180)
-                if r.status_code != 429:
-                    break
+                if r.status_code != 429 or "limit: 0" in r.text:
+                    break  # "limit: 0" = this model has no free quota on your key: don't wait, try the next
                 print(f"  gemini {model} rate limit, waiting 20 s")
                 time.sleep(20)
             if r.status_code in (401, 403):
