@@ -1,0 +1,7 @@
+python-telegram-bot>=21
+yt-dlp[default,curl-cffi]
+python-dotenv
+requests
+numpy
+faster-whisper
+rapidocr_onnxruntime

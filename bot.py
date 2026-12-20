@@ -154,7 +154,10 @@ def search(query: str) -> list[dict]:
         fields = [
             (r.get("topic", ""), 4), (" ".join(r.get("tags", [])), 3), (r.get("kind", "").replace("_", " "), 3),
             (r.get("summary", ""), 2), (r.get("uploader", "") or "", 2),
-            (" ".join(r.get("links_mentioned", [])), 2), (r.get("transcript", ""), 1), (r.get("caption", ""), 1),
+            (" ".join(r.get("links_mentioned", [])), 2),
+            (" ".join(r.get("key_points", [])), 2),
+            (" ".join(f"{it.get('name', '')} {it.get('detail', '')}" for it in r.get("items", [])), 2),
+            (r.get("transcript", ""), 1), (r.get("caption", ""), 1), (r.get("screen_text", ""), 1),
         ]
         score = sum(weight * text.lower().count(w) for w in words for text, weight in fields)
         if score:
@@ -274,6 +277,33 @@ def latest_labels() -> dict:
     return labels
 
 
+def notes_markup(r: dict) -> InlineKeyboardMarkup | None:
+    if r.get("key_points") or r.get("items") or r.get("steps") or r.get("code"):
+        return InlineKeyboardMarkup([[InlineKeyboardButton("\U0001f4d6 Full notes", callback_data=f"notes:{r['id']}")]])
+    return None
+
+
+def notes_text(r: dict) -> str:
+    """Everything needed so you never have to rewatch the reel."""
+    out = [f"\U0001f4d6 {r.get('topic', '')}", r.get("summary", "")]
+    if r.get("key_points"):
+        out += ["", "Key points:"] + [f"\u2022 {p}" for p in r["key_points"]]
+    if r.get("items"):
+        out += ["", "Listed in the reel:"] + [f"{i}. {it['name']}: {it['detail']}" for i, it in enumerate(r["items"], 1)]
+    if r.get("steps"):
+        out += ["", "Steps:"] + [f"{i}. {s}" for i, s in enumerate(r["steps"], 1)]
+    if r.get("code"):
+        out += ["", "Code (copied from the reel, check before running):", r["code"]]
+    out += ["", f"Do: {r.get('action', '')}"]
+    if r.get("deadline"):
+        out.append(f"Deadline: {r['deadline']} (\"{r.get('deadline_source', '')}\")")
+    if r.get("links_mentioned"):
+        out.append("Named in the reel: " + ", ".join(r["links_mentioned"]))
+    out.append(f"\U0001f517 {r.get('url', '')}")
+    text = "\n".join(out)
+    return text if len(text) <= 4000 else text[:3990] + "\n..."
+
+
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if update.effective_user.id != OWNER_ID:
@@ -289,10 +319,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     predicted = record["kind"]
 
+    if action == "notes":
+        await query.answer()
+        await query.message.reply_text(notes_text(record), disable_web_page_preview=True)
+        return
     if action == "ok":
         save_label(rid, predicted, predicted)
         await query.answer("Saved as right.")
-        await query.edit_message_text(query.message.text + "\n\n\u2705 marked right")
+        await query.edit_message_text(query.message.text + "\n\n\u2705 marked right",
+                                      reply_markup=notes_markup(record))
     elif action == "bad":
         rows = [[InlineKeyboardButton(k.replace("_", " "), callback_data=f"fix:{rid}:{k}")
                  for k in KINDS[i:i + 2]] for i in range(0, len(KINDS), 2)]
@@ -304,7 +339,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         record.update({"kind": label, "kind_corrected": True})
         (RESULTS / f"{rid}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         await query.answer("Corrected.")
-        await query.edit_message_text(query.message.text + f"\n\n\u270f\ufe0f corrected to: {label.replace('_', ' ')}")
+        await query.edit_message_text(query.message.text + f"\n\n\u270f\ufe0f corrected to: {label.replace('_', ' ')}",
+                                      reply_markup=notes_markup(record))
 
 
 async def on_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

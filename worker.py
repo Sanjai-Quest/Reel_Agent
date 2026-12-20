@@ -5,10 +5,12 @@ and messages you the result on Telegram with Right / Wrong buttons.
 For every new reel in data/inbox.jsonl:
   1. ffprobe/ffmpeg  -> duration, 16 kHz audio, 3 frames
   2. faster-whisper  -> transcript
-  3. talking reel (40+ words): text only; quiet reel: transcript + 3 frames
+  3. OCR on a frame every ~2 s -> on-screen text (lists, code, titles that are never spoken)
+     enough speech or on-screen text: text only; otherwise transcript + 3 frames
   4. online + GROQ_API_KEY: Groq (whisper-large-v3-turbo + gpt-oss-120b), seconds per reel
      offline, no key, a quiet reel that needs frames, or any Groq error: local Ollama qwen3.5:4b
-  5. code checks: deadline must be quoted from the reel, no invented links/domains
+  5. full notes (key points, every listed item, steps, code) so you never need to rewatch
+     code checks: deadline quoted from the reel, no invented links/domains/items/code
   6. urgency scored in code, saved to data/results/<id>.json, sent to Telegram
 
 Run:  python worker.py   (or let run_all.py start it)
@@ -41,6 +43,8 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_WHISPER = os.getenv("GROQ_WHISPER", "whisper-large-v3-turbo")
 GROQ_URL = "https://api.groq.com/openai/v1"
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
+SCREEN_WORDS = 15           # or this many words of on-screen text
+OCR_MAX_FRAMES = 20         # one frame every ~2 s, at most this many
 POLL_SECONDS = 20
 
 DATA = Path("data")
@@ -54,11 +58,22 @@ KINDS = [
 ]
 
 # field order matters: the model writes summary and topic before it picks a kind
+ITEM = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "detail": {"type": "string"}},
+    "required": ["name", "detail"],
+    "additionalProperties": False,
+}
+
 SCHEMA = {
     "type": "object",
     "properties": {
         "summary": {"type": "string"},
         "topic": {"type": "string"},
+        "key_points": {"type": "array", "items": {"type": "string"}},
+        "items": {"type": "array", "items": ITEM},
+        "steps": {"type": "array", "items": {"type": "string"}},
+        "code": {"type": ["string", "null"]},
         "kind": {"type": "string", "enum": KINDS},
         "action": {"type": "string"},
         "deadline": {"type": ["string", "null"]},
@@ -67,25 +82,32 @@ SCHEMA = {
         "links_mentioned": {"type": "array", "items": {"type": "string"}},
         "tags": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["summary", "topic", "kind", "action", "deadline", "deadline_source",
-                 "effort_minutes", "links_mentioned", "tags"],
+    "required": ["summary", "topic", "key_points", "items", "steps", "code", "kind", "action",
+                 "deadline", "deadline_source", "effort_minutes", "links_mentioned", "tags"],
     "additionalProperties": False,
 }
 
-PROMPT = """You sort saved Instagram reels for one student (AI & Data Science, final year).
-Use ONLY the caption, transcript and frames below. Never add facts from your own knowledge.
-Never write a URL or domain that is not written in the caption or transcript, in any field.
+PROMPT = """You turn saved Instagram reels into notes for one student (AI & Data Science, final year).
+The goal: after reading your notes he should NEVER need to rewatch the reel.
+Use ONLY the caption, transcript, on-screen text and frames below. Never add facts from your own knowledge.
+Never write a URL or domain that is not written in the reel, in any field.
+On-screen text comes from OCR and may have small spelling errors; fix obvious ones, never invent words.
 
 Fill every field:
 - summary: at most 2 short sentences, what the reel actually says or shows.
 - topic: 2-6 words.
-- kind: one of the allowed values. Decide it from what the caption and transcript are about; frames only add detail.
+- key_points: 3-8 bullets with the actual content: facts, numbers, names, claims, tips, warnings. Specific, not vague.
+- items: EVERY tool, website, video, book, course, repo, model, exercise, ingredient or place the reel lists,
+  each with name (as written) and detail (what it is / why it was mentioned, one line). Empty list if none.
+- steps: the ordered steps if the reel teaches a process (install, build, apply, cook, train). Empty list if none.
+- code: code or terminal commands shown or spoken, copied as closely as possible. null if none.
+- kind: one of the allowed values. Decide it from what the caption, transcript and on-screen text are about; frames only add detail.
 - action: one concrete thing the student could do with it (e.g. "Register before the deadline", "Try the code in a notebook").
   Never suggest commenting, liking, following or DMing the creator. If the reel only gives the resource "on comment", suggest searching for the named items instead.
-- deadline: YYYY-MM-DD only if an explicit date appears in the caption, transcript or frames, else null. Today is {today}.
+- deadline: YYYY-MM-DD only if an explicit date appears in the caption, transcript or on-screen text, else null. Today is {today}.
 - deadline_source: copy the exact words that state the deadline, else null.
 - effort_minutes: honest estimate to act on it.
-- links_mentioned: URLs, repo or site names copied exactly as written in the caption or transcript. Never add .com or guess a URL. Empty list if none.
+- links_mentioned: URLs, repo or site names copied exactly as written in the reel. Never add .com or guess a URL. Empty list if none.
 - tags: 2-5 lowercase tags.
 
 CAPTION (by {uploader}):
@@ -93,6 +115,9 @@ CAPTION (by {uploader}):
 
 TRANSCRIPT:
 {transcript}
+
+ON-SCREEN TEXT (OCR):
+{screen}
 """
 
 DOMAIN = re.compile(r"\b[\w-]+(?:\.[\w-]+)*\.(?:com|ai|io|net|org|dev|app|co|in|gg|xyz|me)\b", re.I)
@@ -125,6 +150,42 @@ def extract_frames(video: Path, seconds: float, out_dir: Path) -> list[str]:
         except subprocess.CalledProcessError:
             pass
     return frames
+
+
+_ocr = None
+_ocr_missing = False
+
+
+def screen_text(video: Path, seconds: float, out_dir: Path) -> str:
+    """OCR a frame every ~2 s and keep each distinct line once, in order of appearance."""
+    global _ocr, _ocr_missing
+    if _ocr_missing or seconds <= 0:
+        return ""
+    if _ocr is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+        except ImportError:
+            _ocr_missing = True
+            print("  (on-screen text skipped: pip install rapidocr_onnxruntime)")
+            return ""
+        _ocr = RapidOCR()
+    n = max(1, min(OCR_MAX_FRAMES, int(seconds // 2)))
+    shots = out_dir / "ocr"
+    shots.mkdir(exist_ok=True)
+    try:
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf", f"fps={n / seconds:.4f},scale=720:-2",
+             str(shots / "s%02d.jpg")])
+    except subprocess.CalledProcessError:
+        return ""
+    lines, seen = [], set()
+    for img in sorted(shots.glob("s*.jpg")):
+        found, _ = _ocr(str(img))
+        for _box, text, score in found or []:
+            key = re.sub(r"[^a-z0-9]", "", text.lower())
+            if float(score) >= 0.6 and len(key) >= 3 and key not in seen:
+                seen.add(key)
+                lines.append(text.strip())
+    return "\n".join(lines)[:4000]
 
 
 def groq_headers() -> dict:
@@ -168,15 +229,16 @@ def transcribe(video: Path, out_dir: Path) -> tuple[str, str]:
     return transcribe_local(wav), "local"
 
 
-def build_prompt(caption: str, uploader: str, transcript: str) -> str:
+def build_prompt(caption: str, uploader: str, transcript: str, screen: str = "") -> str:
     return PROMPT.format(today=date.today().isoformat(), uploader=uploader or "unknown",
-                         caption=caption[:2000] or "(none)", transcript=transcript[:6000] or "(no speech)")
+                         caption=caption[:2000] or "(none)", transcript=transcript[:6000] or "(no speech)",
+                         screen=screen[:4000] or "(none)")
 
 
-def ask_groq(caption: str, uploader: str, transcript: str, model: str = GROQ_MODEL) -> dict:
+def ask_groq(caption: str, uploader: str, transcript: str, model: str = GROQ_MODEL, screen: str = "") -> dict:
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": build_prompt(caption, uploader, transcript)}],
+        "messages": [{"role": "user", "content": build_prompt(caption, uploader, transcript, screen)}],
         "temperature": 0,
         "reasoning_effort": "low",
         "response_format": {"type": "json_schema",
@@ -188,8 +250,9 @@ def ask_groq(caption: str, uploader: str, transcript: str, model: str = GROQ_MOD
     return json.loads(r.json()["choices"][0]["message"]["content"])
 
 
-def ask_local(caption: str, uploader: str, transcript: str, frames: list[str], model: str = LOCAL_MODEL) -> dict:
-    prompt = build_prompt(caption, uploader, transcript)
+def ask_local(caption: str, uploader: str, transcript: str, frames: list[str], model: str = LOCAL_MODEL,
+              screen: str = "") -> dict:
+    prompt = build_prompt(caption, uploader, transcript, screen)
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt, "images": frames}],
@@ -204,66 +267,101 @@ def ask_local(caption: str, uploader: str, transcript: str, frames: list[str], m
     return json.loads(r.json()["message"]["content"])
 
 
-def check_deadline(record: dict, caption: str, transcript: str) -> dict:
+def words_of(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", text.lower()))
+
+
+def check_deadline(record: dict, text: str) -> dict:
     """Keep a deadline only if its quoted source really appears in the reel's text."""
     source = (record.get("deadline_source") or "").strip().lower()
-    text = f"{caption}\n{transcript}".lower()
     valid_date = True
     try:
         datetime.strptime(record.get("deadline") or "", "%Y-%m-%d")
     except ValueError:
         valid_date = False
-    if not (source and source in text and valid_date):
+    if not (source and source in text.lower() and valid_date):
         record["deadline"], record["deadline_source"] = None, None
     return record
 
 
-def check_links(record: dict, caption: str, transcript: str) -> dict:
+def check_links(record: dict, text: str) -> dict:
     """Keep only names/URLs that really appear in the reel's text (no guessed domains)."""
-    text = f"{caption}\n{transcript}".lower()
-    record["links_mentioned"] = [x for x in record.get("links_mentioned", []) if x.strip().lower() in text]
+    record["links_mentioned"] = [x for x in record.get("links_mentioned", []) if x.strip().lower() in text.lower()]
     return record
 
 
-def check_text_fields(record: dict, caption: str, transcript: str) -> dict:
-    """Remove domains the model invented in summary/action (not written in the reel)."""
-    text = f"{caption}\n{transcript}".lower()
-    for field in ("summary", "action"):
-        bad = [d for d in DOMAIN.findall(record.get(field) or "") if d.lower() not in text]
-        if not bad:
-            continue
-        if field == "action":
-            names = ", ".join(record.get("links_mentioned") or [])
-            suffix = (": " + names) if names else ""
-            record["action"] = "Look up the sites named in the reel" + suffix + " before signing up."
-        else:
-            for d in bad:
-                record[field] = record[field].replace(d, "[unverified link]")
+def check_items(record: dict, text: str) -> dict:
+    """Drop listed items whose name isn't in the reel (OCR typos allowed: 60% of the name's words must match)."""
+    reel_words, kept = words_of(text), []
+    for item in record.get("items", []):
+        name_words = words_of(item.get("name", ""))
+        if not name_words:
+            if item.get("name", "").strip().lower() in text.lower():
+                kept.append(item)
+        elif len(name_words & reel_words) / len(name_words) >= 0.6:
+            kept.append(item)
+    record["items"] = kept
     return record
 
 
-def classify(caption: str, uploader: str, transcript: str, frames: list[str], model: str | None = None) -> dict:
+def check_code(record: dict, text: str) -> dict:
+    """Keep code only if most of its identifiers really appear in the reel (no code written from memory)."""
+    code = record.get("code") or ""
+    tokens = re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", code)
+    if not tokens:
+        record["code"] = None
+        return record
+    reel_tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", text))
+    if sum(t in reel_tokens for t in tokens) / len(tokens) < 0.5:
+        record["code"] = None
+    return record
+
+
+def check_text_fields(record: dict, text: str) -> dict:
+    """Remove domains the model invented anywhere in the notes (not written in the reel)."""
+    low = text.lower()
+
+    def clean(value: str) -> str:
+        for d in DOMAIN.findall(value or ""):
+            if d.lower() not in low:
+                value = value.replace(d, "[unverified link]")
+        return value
+
+    if any(d.lower() not in low for d in DOMAIN.findall(record.get("action") or "")):
+        names = ", ".join(record.get("links_mentioned") or [])
+        suffix = (": " + names) if names else ""
+        record["action"] = "Look up the sites named in the reel" + suffix + " before signing up."
+    record["summary"] = clean(record.get("summary", ""))
+    record["key_points"] = [clean(p) for p in record.get("key_points", [])]
+    record["steps"] = [clean(p) for p in record.get("steps", [])]
+    for item in record.get("items", []):
+        item["detail"] = clean(item.get("detail", ""))
+    return record
+
+
+def classify(caption: str, uploader: str, transcript: str, frames: list[str], model: str | None = None,
+             screen: str = "") -> dict:
     """Model call plus every code check. Used by the worker and by eval.py.
 
     model=None picks automatically: Groq for text-only reels when a key is set, local otherwise
     (and local whenever Groq fails). "groq:<id>" forces Groq, any other name forces that Ollama model.
     """
     if model and model.startswith("groq:"):
-        record, engine = ask_groq(caption, uploader, transcript, model[5:]), model
+        record, engine = ask_groq(caption, uploader, transcript, model[5:], screen), model
     elif model:
-        record, engine = ask_local(caption, uploader, transcript, frames, model), model
+        record, engine = ask_local(caption, uploader, transcript, frames, model, screen), model
     else:
         record = None
         if GROQ_API_KEY and not frames:
             try:
-                record, engine = ask_groq(caption, uploader, transcript), f"groq:{GROQ_MODEL}"
+                record, engine = ask_groq(caption, uploader, transcript, screen=screen), f"groq:{GROQ_MODEL}"
             except Exception as exc:
                 print(f"  groq failed, using local: {exc}")
         if record is None:
-            record, engine = ask_local(caption, uploader, transcript, frames), LOCAL_MODEL
-    record = check_deadline(record, caption, transcript)
-    record = check_links(record, caption, transcript)
-    record = check_text_fields(record, caption, transcript)
+            record, engine = ask_local(caption, uploader, transcript, frames, screen=screen), LOCAL_MODEL
+    text = f"{caption}\n{transcript}\n{screen}"
+    for check in (check_deadline, check_links, check_items, check_code, check_text_fields):
+        record = check(record, text)
     record["engine"] = engine
     return record
 
@@ -307,6 +405,15 @@ def result_text(record: dict) -> str:
     ]
     if record.get("deadline"):
         lines.append(f"Deadline: {record['deadline']}  (\"{record['deadline_source']}\")")
+    extras = []
+    if record.get("items"):
+        extras.append(f"{len(record['items'])} items listed")
+    if record.get("steps"):
+        extras.append(f"{len(record['steps'])} steps")
+    if record.get("code"):
+        extras.append("code")
+    if extras:
+        lines.append("Notes include: " + ", ".join(extras))
     engine = "Groq" if str(record.get("model", "")).startswith("groq") else "local"
     if record.get("processing_s"):
         lines.append(f"\u23f1 {record['processing_s']:.0f} s ({engine})")
@@ -315,10 +422,14 @@ def result_text(record: dict) -> str:
 
 def notify(record: dict, message_id: int | None = None) -> bool:
     """Turn the progress message into the result (or send a new one)."""
-    buttons = {"inline_keyboard": [[
+    rows = []
+    if record.get("key_points") or record.get("items") or record.get("steps") or record.get("code"):
+        rows.append([{"text": "\U0001f4d6 Full notes", "callback_data": f"notes:{record['id']}"}])
+    rows.append([
         {"text": "\u2705 Right", "callback_data": f"ok:{record['id']}"},
         {"text": "\u274c Wrong kind", "callback_data": f"bad:{record['id']}"},
-    ]]}
+    ])
+    buttons = {"inline_keyboard": rows}
     payload = {"text": result_text(record), "reply_markup": buttons}
     if message_id is not None and tg("editMessageText", {"message_id": message_id, **payload}):
         return True
@@ -352,27 +463,33 @@ def process(entry: dict) -> None:
 
     started = time.time()
     who = f" from {uploader}" if uploader else ""
-    msg = progress(None, f"\u23f3 Working on the reel{who}...\nStep 1/2: listening to the audio")
+    msg = progress(None, f"\u23f3 Working on the reel{who}...\nStep 1/3: reading the text on screen")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         seconds = duration_of(video)
         frames = extract_frames(video, seconds, tmp)
+        screen = screen_text(video, seconds, tmp)
         t_media = time.time()
+        msg = progress(msg, f"\u23f3 Working on the reel{who}...\n"
+                            f"Step 1/3: screen text done ({len(screen.split())} words)\n"
+                            f"Step 2/3: listening to the audio")
         transcript, heard_by = transcribe(video, tmp)
         t_whisper = time.time()
-        if len(transcript.split()) >= TALKING_WORDS:
-            frames = []   # talking reel: images misled the 4B model, the transcript carries it
+        if len(transcript.split()) >= TALKING_WORDS or len(screen.split()) >= SCREEN_WORDS:
+            frames = []   # enough text: images misled the 4B model, text carries it
     brain = "Groq" if (GROQ_API_KEY and not frames) else "the local model (can take ~1 min)"
     msg = progress(msg, f"\u23f3 Working on the reel{who}...\n"
-                        f"Step 1/2: audio done ({t_whisper - t_media:.0f} s)\n"
-                        f"Step 2/2: understanding it with {brain}")
-    record = classify(caption, uploader, transcript, frames)
+                        f"Step 1/3: screen text done ({len(screen.split())} words)\n"
+                        f"Step 2/3: audio done ({t_whisper - t_media:.0f} s)\n"
+                        f"Step 3/3: writing your notes with {brain}")
+    record = classify(caption, uploader, transcript, frames, screen=screen)
     t_llm = time.time()
-    print(f"  media {t_media - started:.0f}s | whisper {t_whisper - t_media:.0f}s ({heard_by}) | "
+    print(f"  media+ocr {t_media - started:.0f}s | whisper {t_whisper - t_media:.0f}s ({heard_by}) | "
           f"llm {t_llm - t_whisper:.0f}s ({record['engine']})")
     record.update({
         "id": rid, "url": entry["url"], "uploader": uploader, "duration_s": round(seconds, 1),
-        "transcript": transcript, "caption": caption, "model": record["engine"], "transcribed_by": heard_by,
+        "transcript": transcript, "caption": caption, "screen_text": screen,
+        "model": record["engine"], "transcribed_by": heard_by,
         "frames_used": len(frames),
         "processed_at": datetime.now().isoformat(timespec="seconds"),
         "processing_s": round(time.time() - started, 1),

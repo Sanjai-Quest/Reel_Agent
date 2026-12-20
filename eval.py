@@ -64,7 +64,8 @@ def main() -> None:
         started = time.time()
         try:
             new = worker.classify(record.get("caption", ""), record.get("uploader", ""),
-                                  record.get("transcript", ""), frames_for(record), args.model)
+                                  record.get("transcript", ""), frames_for(record), args.model,
+                                  screen=record.get("screen_text", ""))
         except Exception as exc:
             print(f"  {rid}: error {exc}")
             continue
