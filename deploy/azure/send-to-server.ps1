@@ -4,21 +4,48 @@
 # Optional: -Key "C:\path\to\reel-agent-key.pem"  (default: Downloads\reel-agent-key.pem)
 param(
     [Parameter(Mandatory = $true)][string]$Ip,
-    [string]$Key = "$HOME\Downloads\reel-agent-key.pem",
+    [string]$Key = "",
     [string]$User = "azureuser"
 )
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent | Split-Path -Parent)
 $target = "$User@$Ip"
-$ssh = @("-i", $Key, "-o", "StrictHostKeyChecking=accept-new")
 
 function Step($text) { Write-Host "`n==> $text" -ForegroundColor Cyan }
+function Check($what) {
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "`nStopped: $what failed (exit code $LASTEXITCODE). Nothing after this step was done." -ForegroundColor Red
+        Write-Host "Your laptop copy is stopped. To run it on the laptop again:  .\restart.ps1; Enable-ScheduledTask ReelAgent" -ForegroundColor Yellow
+        exit 1
+    }
+}
 
-if (-not (Test-Path $Key)) { throw "Key file not found: $Key  (pass -Key with the right path)" }
 if (-not (Test-Path ".env")) { throw "Run this from your reel-inbox folder (no .env here)." }
 
+# The key lives in .ssh, readable only by you (ssh refuses keys other accounts can read)
+$safeKey = Join-Path $HOME ".ssh\reel-agent_key.pem"
+if (-not $Key) {
+    $Key = @($safeKey, "$HOME\Downloads\reel-agent_key.pem", "$HOME\Downloads\reel-agent-key.pem") |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $Key -or -not (Test-Path $Key)) { throw "Key file not found. Pass it with -Key `"C:\path\to\reel-agent_key.pem`"" }
+
 Step "Locking the key file so ssh accepts it"
-icacls $Key /inheritance:r /grant:r "$($env:USERNAME):(R)" | Out-Null
+New-Item -ItemType Directory -Force (Split-Path $safeKey) | Out-Null
+if ((Resolve-Path $Key).Path -ne $safeKey) { Copy-Item $Key $safeKey -Force }
+$Key = $safeKey
+$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$acl = New-Object System.Security.AccessControl.FileSecurity
+$acl.SetAccessRuleProtection($true, $false)   # drop every inherited and extra permission
+$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me, "FullControl", "Allow")))
+Set-Acl -Path $Key -AclObject $acl
+Write-Host "Key saved at $Key (only $me can read it)."
+$ssh = @("-i", $Key, "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=20")
+
+Step "Testing the connection"
+ssh @ssh $target "echo connected"
+Check "Connecting to the server"
+
 
 Step "Stopping the laptop copy (two copies of one bot would fight over messages)"
 if (Test-Path ".\stop.ps1") { & .\stop.ps1 }
@@ -27,6 +54,7 @@ catch { Write-Host "No ReelAgent scheduled task found (fine)." }
 
 Step "Installing on the server (2-5 minutes)"
 ssh @ssh $target "curl -fsSL https://raw.githubusercontent.com/Sanjai-Quest/Reel_Agent/main/deploy/azure/setup.sh | bash"
+Check "Installing on the server"
 
 Step "Packing your notes, slots and settings (videos and logs stay here)"
 $pack = Join-Path $env:TEMP "data-from-laptop.tgz"
@@ -43,6 +71,7 @@ $files = @(".env")
 if (Test-Path $cookies) { $files += $cookies } else { Write-Host "cookies file not found at $cookies, skipping" -ForegroundColor Yellow }
 if ($pack) { $files += $pack }
 scp @ssh @files "${target}:reel-agent/"
+Check "Copying files"
 if ((Test-Path $cookies) -and ((Split-Path $cookies -Leaf) -ne "cookies.txt")) {
     ssh @ssh $target "mv 'reel-agent/$(Split-Path $cookies -Leaf)' reel-agent/cookies.txt"
 }
@@ -50,6 +79,7 @@ if ($pack) { Remove-Item $pack }
 
 Step "Starting it on the server"
 ssh @ssh $target "bash ~/reel-agent/deploy/azure/setup.sh"
+Check "Starting on the server"
 
 Write-Host "`nDone. Check Telegram for 'Reel Agent is running on the server, 24/7'." -ForegroundColor Green
 Write-Host "To log in to the server later:  ssh -i `"$Key`" $target"
