@@ -104,6 +104,35 @@ def download(url: str) -> dict:
     }
 
 
+REEL_ID = re.compile(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)")
+
+
+def already_done(url: str) -> dict | None:
+    """The saved notes for this reel, if you've shared it before."""
+    m = REEL_ID.search(url)
+    return load_result(m.group(1)) if m else None
+
+
+def already_text(r: dict) -> str:
+    when = (r.get("processed_at") or "")[:10]
+    try:
+        when = datetime.fromisoformat(r["processed_at"]).strftime("%d %b")
+    except (KeyError, ValueError):
+        pass
+    status = planner.load_tasks().get(r["id"], {}).get("status")
+    state = {"done": "marked done", "skipped": "skipped"}.get(status, "")
+    lines = [f"\U0001f501 Already in your library (notes from {when}{', ' + state if state else ''}):",
+             f"{r.get('topic', '')} | {str(r.get('kind', '')).replace('_', ' ')}"]
+    if r.get("tldr"):
+        lines.append(f"\U0001f4a1 {r['tldr']}")
+    return "\n".join(lines)
+
+
+def already_buttons(r: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("\U0001f4d6 Full notes", callback_data=f"notes:{r['id']}"),
+                                  InlineKeyboardButton("\U0001f504 Redo notes", callback_data=f"redo:{r['id']}")]])
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     if not OWNER_ID:
@@ -128,6 +157,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         async with download_lock:
             try:
                 url = await asyncio.to_thread(resolve, url)
+                existing = already_done(url)
+                if existing:
+                    await update.message.reply_text(already_text(existing), reply_markup=already_buttons(existing),
+                                                    disable_web_page_preview=True)
+                    continue
                 result = await asyncio.to_thread(download, url)
                 log({"url": url, "status": "downloaded", **result})
                 await update.message.reply_text(
@@ -523,6 +557,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Unplanned. It's still in /events.")
         await query.message.reply_text(f"\u21a9\ufe0f Unplanned: {record.get('topic', '')}. "
                                        "Tap \u2b50 Plan in /events to add it back.")
+        return
+    if action == "redo":
+        await query.answer("Downloading it again...")
+        async with download_lock:
+            try:
+                result = await asyncio.to_thread(download, record["url"])
+            except Exception as exc:
+                await query.message.reply_text(f"Couldn't download it again: {str(exc)[:150]}")
+                return
+            (RESULTS / f"{rid}.json").unlink(missing_ok=True)   # the worker only picks up reels without notes
+            log({"url": record["url"], "status": "downloaded", **result})
+        await query.message.reply_text("\U0001f504 Queued again. New notes in a minute; your plan status is kept.")
         return
     if action == "find":
         ask = record.get("comment_ask") or actions.comment_ask(record)
