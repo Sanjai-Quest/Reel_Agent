@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import wave
 from datetime import date, datetime
@@ -44,7 +45,9 @@ GROQ_WHISPER = os.getenv("GROQ_WHISPER", "whisper-large-v3-turbo")
 GROQ_URL = "https://api.groq.com/openai/v1"
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
 SCREEN_WORDS = 15           # or this many words of on-screen text
-OCR_MAX_FRAMES = 20         # one frame every ~2 s, at most this many
+OCR_MAX_FRAMES = 12         # one frame every ~2 s, at most this many
+OCR_WIDTH = 540             # smaller frames read faster; reel text is large
+OCR_BUDGET_S = 45           # stop reading the screen after this long, keep what was found
 POLL_SECONDS = 20
 
 DATA = Path("data")
@@ -156,8 +159,12 @@ _ocr = None
 _ocr_missing = False
 
 
-def screen_text(video: Path, seconds: float, out_dir: Path) -> str:
-    """OCR a frame every ~2 s and keep each distinct line once, in order of appearance."""
+def screen_text(video: Path, seconds: float, out_dir: Path, on_frame=None) -> str:
+    """OCR a frame every ~2 s and keep each distinct line once, in order of appearance.
+
+    Frames that look the same as the last one read are skipped, and reading stops after
+    OCR_BUDGET_S seconds. on_frame(done, total) is called after each frame for the progress bar.
+    """
     global _ocr, _ocr_missing
     if _ocr_missing or seconds <= 0:
         return ""
@@ -173,12 +180,23 @@ def screen_text(video: Path, seconds: float, out_dir: Path) -> str:
     shots = out_dir / "ocr"
     shots.mkdir(exist_ok=True)
     try:
-        run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf", f"fps={n / seconds:.4f},scale=720:-2",
-             str(shots / "s%02d.jpg")])
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf",
+             f"fps={n / seconds:.4f},scale={OCR_WIDTH}:-2", str(shots / "s%02d.jpg")])
     except subprocess.CalledProcessError:
         return ""
-    lines, seen = [], set()
-    for img in sorted(shots.glob("s*.jpg")):
+    import cv2  # installed with rapidocr
+    images = sorted(shots.glob("s*.jpg"))
+    lines, seen, last_thumb, started = [], set(), None, time.time()
+    for done, img in enumerate(images, 1):
+        if on_frame:
+            on_frame(done, len(images))
+        if time.time() - started > OCR_BUDGET_S:
+            print(f"  ocr budget reached after {done - 1}/{len(images)} frames")
+            break
+        thumb = cv2.resize(cv2.imread(str(img), cv2.IMREAD_GRAYSCALE), (96, 160)).astype("float32")
+        if last_thumb is not None and float((abs(thumb - last_thumb) > 30).mean()) < 0.003:
+            continue  # same slide as before (under 0.3% of pixels changed), nothing new to read
+        last_thumb = thumb
         found, _ = _ocr(str(img))
         for _box, text, score in found or []:
             key = re.sub(r"[^a-z0-9]", "", text.lower())
@@ -387,13 +405,69 @@ def tg(method: str, payload: dict) -> dict | None:
         return None
 
 
-def progress(message_id: int | None, text: str) -> int | None:
-    """Show/update a 'working on it' message; returns its id so later steps can edit it."""
-    if message_id is None:
-        sent = tg("sendMessage", {"text": text})
-        return sent["message_id"] if sent else None
-    tg("editMessageText", {"message_id": message_id, "text": text})
-    return message_id
+class Progress:
+    """A live 'working on it' message: step checklist, progress bar, running timer.
+
+    A background thread re-edits the message every few seconds (so the timer moves even during
+    long single steps) and sends Telegram's 'typing...' indicator.
+    """
+
+    STEPS = ["Reading the text on screen", "Listening to the audio", "Writing your notes"]
+    TICK_S = 4
+
+    def __init__(self, who: str):
+        self.who = who
+        self.started = time.time()
+        self.current = 0
+        self.notes = ["", "", ""]
+        self.bar = ""
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        sent = tg("sendMessage", {"text": self.render()})
+        self.message_id = sent["message_id"] if sent else None
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def render(self) -> str:
+        elapsed = int(time.time() - self.started)
+        lines = [f"\u23f3 Working on the reel{self.who}  \u00b7  {elapsed // 60}:{elapsed % 60:02d}"]
+        for i, name in enumerate(self.STEPS):
+            if i < self.current:
+                mark, extra = "\u2705", f" ({self.notes[i]})" if self.notes[i] else ""
+            elif i == self.current:
+                mark, extra = "\U0001f504", f"  {self.bar}" if self.bar else ""
+            else:
+                mark, extra = "\u25ab\ufe0f", ""
+            lines.append(f"{mark} {i + 1}. {name}{extra}")
+        return "\n".join(lines)
+
+    def frame(self, done: int, total: int) -> None:
+        filled = round(8 * done / max(total, 1))
+        with self._lock:
+            self.bar = "\u2593" * filled + "\u2591" * (8 - filled) + f" {done}/{total}"
+
+    def step_done(self, note: str = "", next_bar: str = "") -> None:
+        with self._lock:
+            self.notes[self.current] = note
+            self.current += 1
+            self.bar = next_bar
+        self._push()
+
+    def _push(self) -> None:
+        if self.message_id is not None:
+            with self._lock:
+                text = self.render()
+            tg("editMessageText", {"message_id": self.message_id, "text": text})
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.TICK_S):
+            tg("sendChatAction", {"action": "typing"})
+            self._push()
+
+    def stop(self) -> int | None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+        return self.message_id
 
 
 def result_text(record: dict) -> str:
@@ -407,9 +481,11 @@ def result_text(record: dict) -> str:
         lines.append(f"Deadline: {record['deadline']}  (\"{record['deadline_source']}\")")
     extras = []
     if record.get("items"):
-        extras.append(f"{len(record['items'])} items listed")
+        n = len(record["items"])
+        extras.append(f"{n} item{'s' if n != 1 else ''} listed")
     if record.get("steps"):
-        extras.append(f"{len(record['steps'])} steps")
+        n = len(record["steps"])
+        extras.append(f"{n} step{'s' if n != 1 else ''}")
     if record.get("code"):
         extras.append("code")
     if extras:
@@ -463,29 +539,34 @@ def process(entry: dict) -> None:
 
     started = time.time()
     who = f" from {uploader}" if uploader else ""
-    msg = progress(None, f"\u23f3 Working on the reel{who}...\nStep 1/3: reading the text on screen")
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp)
-        seconds = duration_of(video)
-        frames = extract_frames(video, seconds, tmp)
-        screen = screen_text(video, seconds, tmp)
-        t_media = time.time()
-        msg = progress(msg, f"\u23f3 Working on the reel{who}...\n"
-                            f"Step 1/3: screen text done ({len(screen.split())} words)\n"
-                            f"Step 2/3: listening to the audio")
-        transcript, heard_by = transcribe(video, tmp)
-        t_whisper = time.time()
-        if len(transcript.split()) >= TALKING_WORDS or len(screen.split()) >= SCREEN_WORDS:
-            frames = []   # enough text: images misled the 4B model, text carries it
-    brain = "Groq" if (GROQ_API_KEY and not frames) else "the local model (can take ~1 min)"
-    msg = progress(msg, f"\u23f3 Working on the reel{who}...\n"
-                        f"Step 1/3: screen text done ({len(screen.split())} words)\n"
-                        f"Step 2/3: audio done ({t_whisper - t_media:.0f} s)\n"
-                        f"Step 3/3: writing your notes with {brain}")
-    record = classify(caption, uploader, transcript, frames, screen=screen)
-    t_llm = time.time()
-    print(f"  media+ocr {t_media - started:.0f}s | whisper {t_whisper - t_media:.0f}s ({heard_by}) | "
-          f"llm {t_llm - t_whisper:.0f}s ({record['engine']})")
+    bar = Progress(who)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            seconds = duration_of(video)
+            frames = extract_frames(video, seconds, tmp)
+            t_media = time.time()
+            screen = screen_text(video, seconds, tmp, on_frame=bar.frame)
+            t_ocr = time.time()
+            bar.step_done(f"{len(screen.split())} words, {t_ocr - t_media:.0f} s",
+                          next_bar="via Groq" if GROQ_API_KEY else "on this laptop")
+            transcript, heard_by = transcribe(video, tmp)
+            t_whisper = time.time()
+            if len(transcript.split()) >= TALKING_WORDS or len(screen.split()) >= SCREEN_WORDS:
+                frames = []   # enough text: images misled the 4B model, text carries it
+        brain = "via Groq" if (GROQ_API_KEY and not frames) else "local model, ~1 min"
+        bar.step_done(f"{len(transcript.split())} words, {t_whisper - t_ocr:.0f} s", next_bar=brain)
+        record = classify(caption, uploader, transcript, frames, screen=screen)
+        t_llm = time.time()
+    except Exception as exc:
+        failed = bar.stop()
+        if failed is not None:
+            tg("editMessageText", {"message_id": failed,
+                                   "text": f"\u26a0\ufe0f Couldn't finish this reel yet: {str(exc)[:150]}\nRetrying shortly."})
+        raise
+    msg = bar.stop()
+    print(f"  media {t_media - started:.0f}s | ocr {t_ocr - t_media:.0f}s | whisper {t_whisper - t_ocr:.0f}s "
+          f"({heard_by}) | llm {t_llm - t_whisper:.0f}s ({record['engine']})")
     record.update({
         "id": rid, "url": entry["url"], "uploader": uploader, "duration_s": round(seconds, 1),
         "transcript": transcript, "caption": caption, "screen_text": screen,
