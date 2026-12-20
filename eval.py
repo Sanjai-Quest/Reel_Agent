@@ -3,8 +3,9 @@ Regression test: re-runs every reel you rated in Telegram through the current
 prompt + model and checks the kind against your label.
 
 Run it after ANY change to the prompt, the checks or the model:
-  python eval.py                        # current model (qwen3.5:4b)
-  python eval.py --model gemma4:e4b     # compare another Ollama model
+  python eval.py                                   # local qwen3.5:4b
+  python eval.py --model groq:openai/gpt-oss-120b  # Groq
+  python eval.py --model gemma4:e4b                # another Ollama model
 
 Writes a report to data/eval/<time>_<model>.json
 """
@@ -84,7 +85,7 @@ def main() -> None:
           f"avg {total_s / len(rows):.0f} s per reel")
 
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
-    out = EVAL_DIR / f"{datetime.now():%Y%m%d_%H%M}_{args.model.replace(':', '-')}.json"
+    out = EVAL_DIR / f"{datetime.now():%Y%m%d_%H%M}_{args.model.replace(':', '-').replace('/', '-')}.json"
     out.write_text(json.dumps({"model": args.model, "accuracy": acc, "n": len(rows), "rows": rows},
                               indent=2), encoding="utf-8")
     print(f"Report saved to {out}")

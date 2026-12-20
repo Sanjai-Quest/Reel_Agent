@@ -24,6 +24,10 @@ LOGS = DIR / "data" / "logs"
 LOGS.mkdir(parents=True, exist_ok=True)
 SCRIPTS = ["bot.py", "worker.py"]
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# children run under python.exe with a hidden console, so the ffmpeg/ffprobe they start
+# share that hidden console instead of each flashing a new window (pythonw has no console)
+_console_python = Path(sys.executable).with_name("python.exe")
+PYTHON = str(_console_python) if _console_python.exists() else sys.executable
 
 
 def log(msg: str) -> None:
@@ -49,7 +53,7 @@ def start(script: str) -> subprocess.Popen:
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
     log(f"starting {script}")
     return subprocess.Popen(
-        [sys.executable, "-u", str(DIR / script)],
+        [PYTHON, "-u", str(DIR / script)],
         cwd=DIR, stdout=out, stderr=subprocess.STDOUT, env=env, creationflags=NO_WINDOW,
     )
 
