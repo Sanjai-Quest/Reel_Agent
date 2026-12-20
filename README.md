@@ -1,9 +1,14 @@
 # Reel Agent
 
 A personal agent for saved Instagram reels. Share a reel to a Telegram bot and it
-sends back notes good enough that you don't need to rewatch it: what the reel says,
-every tool/video/item it lists, the steps, any code, a deadline if there is one,
-and what to do next.
+turns it into a lesson good enough that you don't need to rewatch it:
+
+- **the idea**, taught step by step (examples rebuilt, not squashed into a line)
+- **facts, every listed item, steps and code** pulled from the audio and the text on screen
+- **why it works** (added context, clearly labelled as not from the reel)
+- **for you**: applied to your own projects and goals (`/me` tells it who you are)
+- **done for you**: a draft, template, checklist or starter code it writes for you
+- **related reels** you saved before, and a **quiz** so it sticks
 
 Runs on a laptop. Uses Groq when online and a local model (Qwen3.5 4B via Ollama)
 when offline.
@@ -31,6 +36,7 @@ Code checks run on every result, whatever the model:
 | type any words | search your saved reels; results open in Instagram |
 | `/kinds` `/recent` | browse by kind, or newest first |
 | `/stats` | accuracy from your Right/Wrong ratings, average time |
+| `/me <a few lines about you>` | studies, projects, goals; used for the "For you" and "Done for you" parts |
 
 `python eval.py` re-runs every rated reel and reports accuracy. Run it after any change
 to the prompt or model; `--model groq:openai/gpt-oss-120b` or `--model gemma4:e4b` to compare.

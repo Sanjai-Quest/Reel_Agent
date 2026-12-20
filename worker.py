@@ -56,15 +56,30 @@ RESULTS = DATA / "results"
 RESULTS.mkdir(parents=True, exist_ok=True)
 
 KINDS = [
-    "hackathon_or_event", "internship_or_job", "coding_tutorial", "concept_explainer",
-    "tool_or_repo", "course_or_resource", "place", "recipe", "fitness", "entertainment", "other",
+    "hackathon_or_event", "internship_or_job", "career_advice", "coding_tutorial", "concept_explainer",
+    "tool_or_repo", "course_or_resource", "ai_news", "content_creation", "productivity",
+    "self_improvement", "finance", "place", "recipe", "fitness", "entertainment", "other",
 ]
+ME_FILE = DATA / "me.md"     # who you are, set with /me in Telegram; used for the "For you" section
+DEFAULT_ME = "Final-year B.Tech AI & Data Science student in India, preparing for placements."
 
-# field order matters: the model writes summary and topic before it picks a kind
+# field order matters: the model writes the content first and picks a kind after
 ITEM = {
     "type": "object",
     "properties": {"name": {"type": "string"}, "detail": {"type": "string"}},
     "required": ["name", "detail"],
+    "additionalProperties": False,
+}
+DRAFT = {
+    "type": "object",
+    "properties": {"title": {"type": "string"}, "content": {"type": "string"}},
+    "required": ["title", "content"],
+    "additionalProperties": False,
+}
+CARD = {
+    "type": "object",
+    "properties": {"q": {"type": "string"}, "a": {"type": "string"}},
+    "required": ["q", "a"],
     "additionalProperties": False,
 }
 
@@ -72,11 +87,17 @@ SCHEMA = {
     "type": "object",
     "properties": {
         "summary": {"type": "string"},
+        "tldr": {"type": "string"},
         "topic": {"type": "string"},
+        "lesson": {"type": "array", "items": {"type": "string"}},
         "key_points": {"type": "array", "items": {"type": "string"}},
         "items": {"type": "array", "items": ITEM},
         "steps": {"type": "array", "items": {"type": "string"}},
         "code": {"type": ["string", "null"]},
+        "why_it_works": {"type": "string"},
+        "for_you": {"type": "string"},
+        "done_for_you": DRAFT,
+        "flashcards": {"type": "array", "items": CARD},
         "kind": {"type": "string", "enum": KINDS},
         "action": {"type": "string"},
         "deadline": {"type": ["string", "null"]},
@@ -85,28 +106,48 @@ SCHEMA = {
         "links_mentioned": {"type": "array", "items": {"type": "string"}},
         "tags": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["summary", "topic", "key_points", "items", "steps", "code", "kind", "action",
+    "required": ["summary", "tldr", "topic", "lesson", "key_points", "items", "steps", "code",
+                 "why_it_works", "for_you", "done_for_you", "flashcards", "kind", "action",
                  "deadline", "deadline_source", "effort_minutes", "links_mentioned", "tags"],
     "additionalProperties": False,
 }
 
-PROMPT = """You turn saved Instagram reels into notes for one student (AI & Data Science, final year).
-The goal: after reading your notes he should NEVER need to rewatch the reel.
-Use ONLY the caption, transcript, on-screen text and frames below. Never add facts from your own knowledge.
+PROMPT = """You are a sharp friend who watched a saved Instagram reel so the user doesn't have to.
+Turn it into a lesson he can use. After reading it he should NEVER need to rewatch the reel.
+
+WHO THE USER IS:
+{me}
+
+Two kinds of content, never mixed:
+A) FROM THE REEL (summary, tldr, lesson, key_points, items, steps, code, deadline, links):
+   use ONLY the caption, transcript, on-screen text and frames below. Never add facts from your own knowledge.
+B) ADDED BY YOU (why_it_works, for_you, done_for_you, flashcards): general knowledge and your own writing
+   are allowed here, but never invent statistics, studies, quotes, prices or URLs.
 Never write a URL or domain that is not written in the reel, in any field.
+Ignore filler: "follow for more", "comment X", "link in bio", "save this", "share with a friend".
 On-screen text comes from OCR and may have small spelling errors; fix obvious ones, never invent words.
 
 Fill every field:
 - summary: at most 2 short sentences, what the reel actually says or shows.
+- tldr: one sentence, the single most useful takeaway, written as advice ("Raise a question, answer it, raise the next").
 - topic: 2-6 words.
-- key_points: 3-8 bullets with the actual content: facts, numbers, names, claims, tips, warnings. Specific, not vague.
+- lesson: teach the reel's idea fully, 3-10 bullets, in the order that makes it click. Rebuild any example or story
+  step by step (do not compress it into one line). Explain each step plainly. Empty list only if the reel has no idea to teach.
+- key_points: hard facts the reel states: numbers, names, prices, claims, warnings. Empty list if none beyond the lesson.
 - items: EVERY tool, website, video, book, course, repo, model, exercise, ingredient or place the reel lists,
   each with name (as written) and detail (what it is / why it was mentioned, one line). Empty list if none.
 - steps: the ordered steps if the reel teaches a process (install, build, apply, cook, train). Empty list if none.
 - code: code or terminal commands shown or spoken, copied as closely as possible. null if none.
-- kind: one of the allowed values. Decide it from what the caption, transcript and on-screen text are about; frames only add detail.
-- action: one concrete thing the student could do with it (e.g. "Register before the deadline", "Try the code in a notebook").
-  Never suggest commenting, liking, following or DMing the creator. If the reel only gives the resource "on comment", suggest searching for the named items instead.
+- why_it_works: 1-3 sentences of background on why the idea works or matters. Empty string if nothing useful to add.
+- for_you: 1-3 sentences applying it to THIS user's life, projects or goals above. Concrete, name his projects when relevant.
+  Empty string if it truly does not apply.
+- done_for_you: do the work for him when the reel suggests a task: a ready-to-use draft, template, checklist, prompt,
+  study plan or starter code, tailored to him (title + content, content up to ~150 words). Empty title and content if nothing fits.
+- flashcards: 1-2 question/answer pairs that test the core idea. Empty list for pure entertainment.
+- kind: one of the allowed values. Decide it from what the reel is about; frames only add detail.
+- action: one concrete next step for him (e.g. "Post the draft on LinkedIn this week", "Run the code in a notebook").
+  Never suggest commenting, liking, following or DMing the creator. If the reel only gives the resource "on comment",
+  suggest searching for the named items instead.
 - deadline: YYYY-MM-DD only if an explicit date appears in the caption, transcript or on-screen text, else null. Today is {today}.
 - deadline_source: copy the exact words that state the deadline, else null.
 - effort_minutes: honest estimate to act on it.
@@ -247,8 +288,16 @@ def transcribe(video: Path, out_dir: Path) -> tuple[str, str]:
     return transcribe_local(wav), "local"
 
 
+def about_me() -> str:
+    try:
+        text = ME_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    return text[:1500] or DEFAULT_ME
+
+
 def build_prompt(caption: str, uploader: str, transcript: str, screen: str = "") -> str:
-    return PROMPT.format(today=date.today().isoformat(), uploader=uploader or "unknown",
+    return PROMPT.format(today=date.today().isoformat(), uploader=uploader or "unknown", me=about_me(),
                          caption=caption[:2000] or "(none)", transcript=transcript[:6000] or "(no speech)",
                          screen=screen[:4000] or "(none)")
 
@@ -286,7 +335,7 @@ def ask_local(caption: str, uploader: str, transcript: str, frames: list[str], m
         "think": False,          # routine extraction: no long reasoning on a laptop CPU
         "stream": False,
         "keep_alive": "5m",
-        "options": {"temperature": 0, "num_ctx": 8192, "num_thread": 6},
+        "options": {"temperature": 0, "num_ctx": 12288, "num_thread": 6},
     }
     r = requests.post(f"{OLLAMA_URL}/api/chat", json=body, timeout=600)
     r.raise_for_status()
@@ -357,11 +406,16 @@ def check_text_fields(record: dict, text: str) -> dict:
         names = ", ".join(record.get("links_mentioned") or [])
         suffix = (": " + names) if names else ""
         record["action"] = "Look up the sites named in the reel" + suffix + " before signing up."
-    record["summary"] = clean(record.get("summary", ""))
-    record["key_points"] = [clean(p) for p in record.get("key_points", [])]
-    record["steps"] = [clean(p) for p in record.get("steps", [])]
+    for field in ("summary", "tldr", "why_it_works", "for_you"):
+        record[field] = clean(record.get(field, ""))
+    for field in ("lesson", "key_points", "steps"):
+        record[field] = [clean(p) for p in record.get(field, [])]
     for item in record.get("items", []):
         item["detail"] = clean(item.get("detail", ""))
+    draft = record.get("done_for_you") or {}
+    record["done_for_you"] = {"title": clean(draft.get("title", "")), "content": clean(draft.get("content", ""))}
+    for card in record.get("flashcards", []):
+        card["q"], card["a"] = clean(card.get("q", "")), clean(card.get("a", ""))
     return record
 
 
@@ -480,24 +534,28 @@ class Progress:
 
 def result_text(record: dict) -> str:
     icon = {"high": "[HIGH]", "medium": "[MED]", "low": "[LOW]", "expired": "[EXPIRED]"}[record["urgency"]]
-    lines = [
-        f"{icon} {record['topic']} | {record['kind'].replace('_', ' ')}",
-        record["summary"],
-        f"Do: {record['action']} (~{record['effort_minutes']} min)",
-    ]
+    lines = [f"{icon} {record['topic']} | {record['kind'].replace('_', ' ')}"]
+    lines.append(f"\U0001f4a1 {record.get('tldr') or record['summary']}")
+    lines.append(f"Do: {record['action']} (~{record['effort_minutes']} min)")
     if record.get("deadline"):
         lines.append(f"Deadline: {record['deadline']}  (\"{record['deadline_source']}\")")
     extras = []
+    if record.get("lesson"):
+        extras.append("lesson")
     if record.get("items"):
         n = len(record["items"])
-        extras.append(f"{n} item{'s' if n != 1 else ''} listed")
+        extras.append(f"{n} item{'s' if n != 1 else ''}")
     if record.get("steps"):
         n = len(record["steps"])
         extras.append(f"{n} step{'s' if n != 1 else ''}")
     if record.get("code"):
         extras.append("code")
+    if (record.get("done_for_you") or {}).get("content"):
+        extras.append("draft for you")
+    if record.get("flashcards"):
+        extras.append("quiz")
     if extras:
-        lines.append("Notes include: " + ", ".join(extras))
+        lines.append("Inside: " + " \u00b7 ".join(extras))
     engine = "Groq" if str(record.get("model", "")).startswith("groq") else "local"
     if record.get("processing_s"):
         lines.append(f"\u23f1 {record['processing_s']:.0f} s ({engine})")
@@ -507,7 +565,7 @@ def result_text(record: dict) -> str:
 def notify(record: dict, message_id: int | None = None) -> bool:
     """Turn the progress message into the result (or send a new one)."""
     rows = []
-    if record.get("key_points") or record.get("items") or record.get("steps") or record.get("code"):
+    if any(record.get(k) for k in ("lesson", "key_points", "items", "steps", "code", "for_you")):
         rows.append([{"text": "\U0001f4d6 Full notes", "callback_data": f"notes:{record['id']}"}])
     rows.append([
         {"text": "\u2705 Right", "callback_data": f"ok:{record['id']}"},

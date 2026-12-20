@@ -60,9 +60,11 @@ def resolve(url: str) -> str:
     return "https://www." + match.group(0) if match else url
 
 KINDS = [
-    "hackathon_or_event", "internship_or_job", "coding_tutorial", "concept_explainer",
-    "tool_or_repo", "course_or_resource", "place", "recipe", "fitness", "entertainment", "other",
+    "hackathon_or_event", "internship_or_job", "career_advice", "coding_tutorial", "concept_explainer",
+    "tool_or_repo", "course_or_resource", "ai_news", "content_creation", "productivity",
+    "self_improvement", "finance", "place", "recipe", "fitness", "entertainment", "other",
 ]
+ME_FILE = DATA / "me.md"
 
 # one download at a time, so Instagram sees a person, not a script
 download_lock = asyncio.Lock()
@@ -155,7 +157,7 @@ def search(query: str) -> list[dict]:
             (r.get("topic", ""), 4), (" ".join(r.get("tags", [])), 3), (r.get("kind", "").replace("_", " "), 3),
             (r.get("summary", ""), 2), (r.get("uploader", "") or "", 2),
             (" ".join(r.get("links_mentioned", [])), 2),
-            (" ".join(r.get("key_points", [])), 2),
+            (" ".join(r.get("key_points", [])), 2), (" ".join(r.get("lesson", [])), 2), (r.get("tldr", ""), 3),
             (" ".join(f"{it.get('name', '')} {it.get('detail', '')}" for it in r.get("items", [])), 2),
             (r.get("transcript", ""), 1), (r.get("caption", ""), 1), (r.get("screen_text", ""), 1),
         ]
@@ -277,24 +279,54 @@ def latest_labels() -> dict:
     return labels
 
 
+def has_notes(r: dict) -> bool:
+    return any(r.get(k) for k in ("lesson", "key_points", "items", "steps", "code", "for_you"))
+
+
 def notes_markup(r: dict) -> InlineKeyboardMarkup | None:
-    if r.get("key_points") or r.get("items") or r.get("steps") or r.get("code"):
+    if has_notes(r):
         return InlineKeyboardMarkup([[InlineKeyboardButton("\U0001f4d6 Full notes", callback_data=f"notes:{r['id']}")]])
     return None
 
 
+def related(r: dict, limit: int = 3) -> list[dict]:
+    """Other saved reels on the same subject: shared tags count most, then topic words, then kind."""
+    tags = {t.lower() for t in r.get("tags", [])}
+    words = set(re.findall(r"[a-z0-9]{4,}", (r.get("topic", "") + " " + r.get("tldr", "")).lower()))
+    scored = []
+    for other in all_results():
+        if other["id"] == r["id"]:
+            continue
+        score = 3 * len(tags & {t.lower() for t in other.get("tags", [])})
+        score += 2 * len(words & set(re.findall(r"[a-z0-9]{4,}", (other.get("topic", "") + " " + other.get("tldr", "")).lower())))
+        score += 1 if other.get("kind") == r.get("kind") and r.get("kind") != "other" else 0
+        if score >= 3:
+            scored.append((score, other))
+    return [o for _, o in sorted(scored, key=lambda x: x[0], reverse=True)[:limit]]
+
+
 def notes_text(r: dict) -> str:
     """Everything needed so you never have to rewatch the reel."""
-    out = [f"\U0001f4d6 {r.get('topic', '')}", r.get("summary", "")]
+    out = [f"\U0001f4d6 {r.get('topic', '')}"]
+    if r.get("tldr"):
+        out.append(f"\U0001f4a1 {r['tldr']}")
+    if r.get("lesson"):
+        out += ["", "THE IDEA (from the reel)"] + [f"{i}. {p}" for i, p in enumerate(r["lesson"], 1)]
+    elif r.get("summary"):
+        out += ["", r["summary"]]
     if r.get("key_points"):
-        out += ["", "Key points:"] + [f"\u2022 {p}" for p in r["key_points"]]
+        out += ["", "FACTS (from the reel)"] + [f"\u2022 {p}" for p in r["key_points"]]
     if r.get("items"):
-        out += ["", "Listed in the reel:"] + [f"{i}. {it['name']}: {it['detail']}" for i, it in enumerate(r["items"], 1)]
+        out += ["", "LISTED IN THE REEL"] + [f"{i}. {it['name']}: {it['detail']}" for i, it in enumerate(r["items"], 1)]
     if r.get("steps"):
-        out += ["", "Steps:"] + [f"{i}. {s}" for i, s in enumerate(r["steps"], 1)]
+        out += ["", "STEPS"] + [f"{i}. {s}" for i, s in enumerate(r["steps"], 1)]
     if r.get("code"):
-        out += ["", "Code (copied from the reel, check before running):", r["code"]]
-    out += ["", f"Do: {r.get('action', '')}"]
+        out += ["", "CODE (copied from the reel, check before running)", r["code"]]
+    if r.get("why_it_works"):
+        out += ["", "WHY IT WORKS (added context, not from the reel)", r["why_it_works"]]
+    if r.get("for_you"):
+        out += ["", "\U0001f3af FOR YOU", r["for_you"]]
+    out += ["", f"\u27a1\ufe0f Do: {r.get('action', '')}"]
     if r.get("deadline"):
         out.append(f"Deadline: {r['deadline']} (\"{r.get('deadline_source', '')}\")")
     if r.get("links_mentioned"):
@@ -302,6 +334,21 @@ def notes_text(r: dict) -> str:
     out.append(f"\U0001f517 {r.get('url', '')}")
     text = "\n".join(out)
     return text if len(text) <= 4000 else text[:3990] + "\n..."
+
+
+def notes_buttons(r: dict) -> InlineKeyboardMarkup | None:
+    rows = []
+    extra = []
+    draft = r.get("done_for_you") or {}
+    if draft.get("content"):
+        extra.append(InlineKeyboardButton("\u270d\ufe0f Done for you", callback_data=f"draft:{r['id']}"))
+    if r.get("flashcards"):
+        extra.append(InlineKeyboardButton("\U0001f9e0 Quiz me", callback_data=f"quiz:{r['id']}:0"))
+    if extra:
+        rows.append(extra)
+    for other in related(r):
+        rows.append([InlineKeyboardButton(f"\U0001f517 Related: {button_label(other)}"[:64], url=other["url"])])
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -321,7 +368,30 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if action == "notes":
         await query.answer()
-        await query.message.reply_text(notes_text(record), disable_web_page_preview=True)
+        await query.message.reply_text(notes_text(record), disable_web_page_preview=True,
+                                       reply_markup=notes_buttons(record))
+        return
+    if action == "draft":
+        draft = record.get("done_for_you") or {}
+        await query.answer()
+        await query.message.reply_text(f"\u270d\ufe0f {draft.get('title', 'Draft')} (written for you, edit before using)\n\n"
+                                       f"{draft.get('content', '')}"[:4000])
+        return
+    if action in ("quiz", "ans"):
+        cards = record.get("flashcards") or []
+        n = int(rest[0]) if rest else 0
+        if n >= len(cards):
+            await query.answer("No more questions.")
+            return
+        await query.answer()
+        if action == "quiz":
+            await query.message.reply_text(
+                f"\U0001f9e0 Q{n + 1}/{len(cards)}: {cards[n]['q']}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Show answer", callback_data=f"ans:{rid}:{n}")]]))
+        else:
+            nxt = [[InlineKeyboardButton("Next question", callback_data=f"quiz:{rid}:{n + 1}")]] if n + 1 < len(cards) else []
+            await query.edit_message_text(f"\U0001f9e0 Q{n + 1}/{len(cards)}: {cards[n]['q']}\n\nA: {cards[n]['a']}",
+                                          reply_markup=InlineKeyboardMarkup(nxt) if nxt else None)
         return
     if action == "ok":
         save_label(rid, predicted, predicted)
@@ -365,12 +435,28 @@ async def on_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(l for l in lines if l is not None))
 
 
+async def on_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/me <text> saves who you are (used for the 'For you' and 'Done for you' parts); /me alone shows it."""
+    if update.effective_user.id != OWNER_ID:
+        return
+    text = update.message.text.partition(" ")[2].strip()
+    if not text:
+        current = ME_FILE.read_text(encoding="utf-8").strip() if ME_FILE.exists() else "(not set yet)"
+        await update.message.reply_text(
+            "About you:\n" + current + "\n\nTo change it: /me followed by a few lines about your studies, "
+            "projects, goals and what you're working towards.")
+        return
+    ME_FILE.write_text(text[:1500], encoding="utf-8")
+    await update.message.reply_text("Saved. New reels will be tailored to this.")
+
+
 async def set_menu(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("recent", "Latest processed reels"),
         BotCommand("kinds", "Browse reels by kind"),
         BotCommand("find", "Search saved reels, e.g. /find rag"),
         BotCommand("stats", "Accuracy and speed"),
+        BotCommand("me", "Tell the agent about you (for tailored notes)"),
     ])
 
 
@@ -380,6 +466,7 @@ def main() -> None:
     app.add_handler(CommandHandler("find", on_find))
     app.add_handler(CommandHandler("recent", on_recent))
     app.add_handler(CommandHandler("kinds", on_kinds))
+    app.add_handler(CommandHandler("me", on_me))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     print("Bot running. Send a reel link, or type words to search. Ctrl+C to stop.")
