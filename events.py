@@ -194,44 +194,155 @@ def _local(iso: str) -> datetime | None:
         return None
 
 
-def fetch_luma() -> list[dict]:
-    s = load_settings()
+def _luma_entry(entry: dict, s: dict) -> dict | None:
+    """One Luma entry (discover or calendar list) -> event, or None if it's too far away."""
+    e = entry.get("event") or entry
+    start, end = _local(e.get("start_at") or entry.get("start_at")), _local(e.get("end_at"))
+    if not e.get("url") or not start:
+        return None
+    online = e.get("location_type") not in ("offline", None)   # online, zoom, discord, ...
+    coord = e.get("coordinate") or {}
+    if not online and coord.get("latitude") is not None and \
+            _km(s["lat"], s["lng"], coord["latitude"], coord["longitude"]) > s["radius_km"]:
+        return None
+    geo = e.get("geo_address_info") or {}
+    area = ", ".join(x for x in (geo.get("sublocality"), geo.get("city")) if x) or geo.get("city_state", "")
+    cal = entry.get("calendar") or {}
+    ticket = entry.get("ticket_info") or {}
+    price = "free" if ticket.get("is_free") else "paid" if ticket else ""
+    if ticket.get("require_approval"):
+        price += ", needs approval"
+    hosts = [h.get("name") for h in entry.get("hosts") or [] if h.get("name")]
+    ev = _event("Luma", e.get("name"), f"https://luma.com/{e['url']}", start.date(), online,
+                "" if online else area, [], cal.get("name") or (hosts[0] if hosts else ""), "", start)
+    ev.update({"ends": end, "price": price.strip(", "), "calendar_id": cal.get("api_id") or e.get("calendar_api_id"),
+               "address": geo.get("full_address") if geo.get("mode") == "shown" else "",
+               "_blob": " ".join([cal.get("name") or "", cal.get("description_short") or ""] + hosts)})
+    return ev
+
+
+def _luma_pages(url: str, params: dict, s: dict, pages: int = 3) -> list[dict]:
     out, cursor = [], None
-    for _ in range(3):  # up to 3 pages
-        params = {"latitude": s["lat"], "longitude": s["lng"], "pagination_limit": 50}
-        if cursor:
-            params["pagination_cursor"] = cursor
-        r = requests.get("https://api.lu.ma/discover/get-paginated-events", headers=UA, timeout=25, params=params)
+    for _ in range(pages):
+        q = dict(params, pagination_limit=50, **({"pagination_cursor": cursor} if cursor else {}))
+        r = requests.get(url, headers=UA, timeout=25, params=q)
         r.raise_for_status()
         body = r.json()
-        for entry in body.get("entries", []):
-            e = entry.get("event") or {}
-            start, end = _local(e.get("start_at") or entry.get("start_at")), _local(e.get("end_at"))
-            if not e.get("url") or not start:
-                continue
-            online = e.get("location_type") == "online"
-            coord = e.get("coordinate") or {}
-            if not online and coord.get("latitude") is not None and \
-                    _km(s["lat"], s["lng"], coord["latitude"], coord["longitude"]) > s["radius_km"]:
-                continue
-            geo = e.get("geo_address_info") or {}
-            area = ", ".join(x for x in (geo.get("sublocality"), geo.get("city")) if x) or geo.get("city_state", "")
-            cal = entry.get("calendar") or {}
-            ticket = entry.get("ticket_info") or {}
-            price = "free" if ticket.get("is_free") else "paid" if ticket else ""
-            if ticket.get("require_approval"):
-                price += ", needs approval"
-            hosts = [h.get("name") for h in entry.get("hosts") or [] if h.get("name")]
-            ev = _event("Luma", e.get("name"), f"https://luma.com/{e['url']}", start.date(), online,
-                        "" if online else area, [], cal.get("name") or (hosts[0] if hosts else ""), "", start)
-            ev.update({"ends": end, "price": price.strip(", "),
-                       "address": geo.get("full_address") if geo.get("mode") == "shown" else "",
-                       "_blob": " ".join([cal.get("name") or "", cal.get("description_short") or ""] + hosts)})
-            out.append(ev)
+        out += [ev for ev in (_luma_entry(x, s) for x in body.get("entries", [])) if ev]
         cursor = body.get("next_cursor")
         if not body.get("has_more") or not cursor:
             break
     return out
+
+
+def fetch_luma() -> list[dict]:
+    s = load_settings()
+    found = _luma_pages("https://api.lu.ma/discover/get-paginated-events",
+                        {"latitude": s["lat"], "longitude": s["lng"]}, s)
+    # organisers of events you liked: their upcoming events, near you or online
+    for cal in load_taste()["calendars"]:
+        try:
+            for ev in _luma_pages("https://api.lu.ma/calendar/get-items",
+                                  {"calendar_api_id": cal["id"], "period": "future"}, s, pages=1):
+                ev["followed"] = cal["name"]
+                ev["calendar_id"] = cal["id"]
+                ev["organizer"] = ev["organizer"] or cal["name"]
+                found.append(ev)
+        except Exception:
+            continue  # one calendar failing shouldn't stop the rest
+    seen, out = set(), []
+    for ev in sorted(found, key=lambda e: not e.get("followed")):  # keep the 'followed' copy
+        if ev["id"] not in seen:
+            seen.add(ev["id"])
+            out.append(ev)
+    return out
+
+
+# ---------- your taste: events you went to ----------
+
+TASTE = DATA / "event_taste.json"
+
+
+def load_taste() -> dict:
+    try:
+        t = json.loads(TASTE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        t = {}
+    return {"liked": t.get("liked", []), "calendars": t.get("calendars", [])}
+
+
+def _mirror_text(node) -> str:
+    if isinstance(node, dict):
+        return (node.get("text") or "") + " " + " ".join(_mirror_text(c) for c in node.get("content") or [])
+    if isinstance(node, list):
+        return " ".join(_mirror_text(c) for c in node)
+    return ""
+
+
+def luma_slugs(text: str) -> list[str]:
+    return re.findall(r"(?:luma\.com|lu\.ma)/(?!calendar/|user/|discover)([A-Za-z0-9_-]+)", text)
+
+
+def like(slug: str) -> dict:
+    """Remember a Luma event you liked: its topic (for matching) and its organiser (followed)."""
+    r = requests.get("https://api.lu.ma/url", headers=UA, timeout=25, params={"url": slug})
+    r.raise_for_status()
+    data = r.json().get("data") or {}
+    e, cal = data.get("event") or {}, data.get("calendar") or {}
+    if not e.get("name"):
+        raise ValueError("that link isn't a Luma event")
+    hosts = [h.get("name") for h in data.get("hosts") or [] if h.get("name")]
+    item = {"slug": slug, "name": e["name"], "calendar": cal.get("name", ""), "hosts": hosts,
+            "city": (e.get("geo_address_info") or {}).get("city", ""),
+            "about": re.sub(r"\s+", " ", _mirror_text(data.get("description_mirror")))[:700].strip()}
+    t = load_taste()
+    t["liked"] = [x for x in t["liked"] if x["slug"] != slug] + [item]
+    if cal.get("api_id") and not cal.get("is_personal") and all(c["id"] != cal["api_id"] for c in t["calendars"]):
+        t["calendars"].append({"id": cal["api_id"], "name": cal.get("name") or (hosts[0] if hosts else "?"),
+                               "slug": cal.get("slug", "")})
+    TASTE.parent.mkdir(parents=True, exist_ok=True)
+    TASTE.write_text(json.dumps(t, ensure_ascii=False, indent=2), encoding="utf-8")
+    return item
+
+
+def unfollow(name: str) -> bool:
+    t = load_taste()
+    keep = [c for c in t["calendars"] if c["name"].lower() != name.lower()]
+    changed = len(keep) != len(t["calendars"])
+    t["calendars"] = keep
+    TASTE.write_text(json.dumps(t, ensure_ascii=False, indent=2), encoding="utf-8")
+    return changed
+
+
+PICK_SCHEMA = {"type": "object", "properties": {"picks": {"type": "array", "items": {
+    "type": "object", "properties": {"n": {"type": "integer"}, "why": {"type": "string"}},
+    "required": ["n", "why"], "additionalProperties": False}}},
+    "required": ["picks"], "additionalProperties": False}
+
+
+def taste_picks(candidates: list[dict]) -> dict[str, str]:
+    """Ask Groq which new events are like the ones you went to. {event id: short reason}. {} if unavailable."""
+    import os
+    key, liked = os.getenv("GROQ_API_KEY"), load_taste()["liked"]
+    if not key or not liked or not candidates:
+        return {}
+    past = "\n".join(f"- {x['name']} (by {x['calendar'] or ', '.join(x['hosts'])}): {x['about'][:300]}" for x in liked)
+    new = "\n".join(f"{i}. {c['title']} | by {c['organizer'] or '?'} | {c.get('_blob', '')[:150]}"
+                    for i, c in enumerate(candidates[:60]))
+    prompt = (f"Events this person attended and liked:\n{past}\n\nNew events:\n{new}\n\n"
+              "Pick only the new events that are clearly the same kind: similar topic AND similar format "
+              "(hands-on building, technical workshops, developer community meetups). Skip sales, marketing, "
+              "networking-only, sports, books and lifestyle events unless they are clearly technical. "
+              "For each pick give 'why' in under 12 words, naming which attended event it resembles.")
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions", timeout=60,
+                      headers={"Authorization": f"Bearer {key}"},
+                      json={"model": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"), "temperature": 0,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "response_format": {"type": "json_schema",
+                                                "json_schema": {"name": "picks", "strict": True, "schema": PICK_SCHEMA}}})
+    r.raise_for_status()
+    picks = json.loads(r.json()["choices"][0]["message"]["content"])["picks"]
+    return {candidates[p["n"]]["id"]: p["why"] for p in picks if 0 <= p["n"] < min(60, len(candidates))}
 
 
 SOURCES = {"Devpost": fetch_devpost, "Unstop": fetch_unstop, "Devfolio": fetch_devfolio, "Luma": fetch_luma}
@@ -324,13 +435,31 @@ def run(today: date | None = None) -> tuple[list[dict], dict]:
                       (name == "Luma" and e["title"] and e["deadline"] and e["deadline"] >= today)]
         except Exception as exc:
             status[name] = f"failed: {str(exc)[:120]}"
+    fresh = [e for e in found if e["source"] == "Luma" and not (RESULTS / f"{e['id']}.json").exists()]
+    taste = load_taste()
+    picks = {}
+    if taste["liked"] and fresh:
+        try:
+            picks = taste_picks(fresh)
+            status["Your taste"] = f"ok: {len(picks)} of {len(fresh)} new Luma events look like ones you went to"
+        except Exception as exc:
+            status["Your taste"] = f"failed: {str(exc)[:120]}"
+    for e in fresh:
+        e["why"] = picks.get(e["id"], "")
+        if e.get("followed"):
+            e["why"] = e["why"] or f"from {e['followed']}, who ran an event you went to"
+        if taste["liked"]:   # once you've liked events, Luma alerts follow your taste, not keywords
+            e["topic_match"], e["_match"] = e["_match"], bool(e["why"])
     new = []
     for ev in sorted(found, key=lambda e: e["deadline"]):
         path = RESULTS / f"{ev['id']}.json"
         if path.exists():
             continue
         record = to_record(ev)
-        record["topic_match"] = ev["_match"]
+        record["topic_match"] = ev.get("topic_match", ev["_match"]) or bool(ev.get("why"))
+        if ev.get("why"):
+            record["why"] = ev["why"]
+            record["for_you"] = f"Picked for you: {ev['why']}"
         days = (ev["deadline"] - today).days
         record["urgency"] = "high" if days <= 3 else "medium" if days <= 14 else "low"
         record["radar"] = "new"        # not planned until you tap "Plan it"
@@ -376,7 +505,7 @@ def digest(records: list[dict], title: str, mark_match: bool = False) -> tuple[s
             info = f"{where_of(r)} · {when}" + (f" · {price}" if price else "")
         else:
             info = f"{where_of(r)} · {r['event_source']} · closes {due:%d %b} ({left})"
-        lines.append(f"\n{i}. {r['topic']}{star}\n   {info}")
+        lines.append(f"\n{i}. {r['topic']}{star}\n   {info}" + (f"\n   \U0001f449 {r['why']}" if r.get("why") else ""))
         btns = [{"text": f"📖 {i}", "callback_data": f"notes:{r['id']}"}]
         if r.get("radar") != "interested":
             btns.append({"text": f"⭐ Plan {i}", "callback_data": f"evyes:{r['id']}"})

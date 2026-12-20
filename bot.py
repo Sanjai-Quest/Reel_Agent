@@ -112,6 +112,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return  # ignore everyone else
 
     text = update.message.text or update.message.caption or ""
+    slugs = events.luma_slugs(text)
+    if slugs:
+        await like_events(update, slugs)
+        return
     urls = [m.group(0) for m in IG_URL.finditer(text)]
     if not urls:
         if text.strip():
@@ -663,6 +667,51 @@ async def on_events(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                     reply_markup=markup(rows), disable_web_page_preview=True)
 
 
+async def like_events(update: Update, slugs: list[str]) -> None:
+    """Luma links you send = events you liked. Their topic shapes suggestions; their organisers are followed."""
+    lines = []
+    for slug in dict.fromkeys(slugs):
+        try:
+            item = await asyncio.to_thread(events.like, slug)
+            by = item["calendar"] or ", ".join(item["hosts"])
+            lines.append(f"\u2764\ufe0f {item['name']}  (by {by})")
+        except Exception as exc:
+            lines.append(f"\u26a0\ufe0f {slug}: couldn't read it ({str(exc)[:80]})")
+    follows = ", ".join(c["name"] for c in events.load_taste()["calendars"]) or "none yet"
+    await update.message.reply_text(
+        "Saved as events you liked:\n" + "\n".join(lines) +
+        f"\n\nFollowing: {follows}\nNew Luma events like these, and anything new from these organisers, "
+        "will come in the radar. Looking now...")
+    new, status = await asyncio.to_thread(events.run)
+    picks = [r for r in events.open_events() if r.get("why")]
+    if not picks:
+        note = status.get("Your taste", "")
+        await update.message.reply_text("Nothing upcoming that's close enough yet. I'll keep checking every morning."
+                                        + (f"\n({note})" if note.startswith("failed") else ""))
+        return
+    text, rows = events.digest(picks[:10], f"\U0001f3af Upcoming events like the ones you went to ({len(picks)}):")
+    await update.message.reply_text(text, reply_markup=markup(rows), disable_web_page_preview=True)
+
+
+async def on_taste(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    arg = update.message.text.partition(" ")[2].strip()
+    if arg.lower().startswith("unfollow "):
+        name = arg[9:].strip()
+        await update.message.reply_text(f"Unfollowed {name}." if events.unfollow(name) else f"Not following '{name}'.")
+        return
+    t = events.load_taste()
+    if not t["liked"]:
+        await update.message.reply_text("Send me Luma links of events you went to and liked. "
+                                        "I'll suggest similar ones and follow their organisers.")
+        return
+    lines = ["Events you liked:"] + [f"\u2022 {x['name']}" for x in t["liked"]]
+    lines += ["", "Following:"] + [f"\u2022 {c['name']}" for c in t["calendars"]]
+    lines += ["", "Send more Luma links to add events. /taste unfollow <name> to stop following an organiser."]
+    await update.message.reply_text("\n".join(lines))
+
+
 async def on_weekend(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_user.id != OWNER_ID:
         return
@@ -701,6 +750,7 @@ async def set_menu(app: Application) -> None:
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
         BotCommand("events", "Open hackathons and events that match you"),
         BotCommand("weekend", "What's on near you this Saturday and Sunday"),
+        BotCommand("taste", "Events you liked and organisers you follow"),
         BotCommand("recent", "Latest processed reels"),
         BotCommand("kinds", "Browse reels by kind"),
         BotCommand("find", "Search saved reels, e.g. /find rag"),
@@ -721,6 +771,7 @@ def main() -> None:
     app.add_handler(CommandHandler("week", on_week))
     app.add_handler(CommandHandler("events", on_events))
     app.add_handler(CommandHandler("weekend", on_weekend))
+    app.add_handler(CommandHandler("taste", on_taste))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     print("Bot running. Send a reel link, or type words to search. Ctrl+C to stop.")

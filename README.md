@@ -43,6 +43,7 @@ Code checks run on every result, whatever the model:
 | 📅 / 🧪 / 🛡 under Full notes | calendar file for the deadline and slot, a Jupyter notebook from a coding reel, a domain-age and HTTPS check for sites a reel names |
 | `/events` | events radar: open hackathons from Devpost, Unstop and Devfolio, plus Luma events near you, that fit you (online or your cities, your topics), checked every morning at 9; ⭐ Plan fits one into your slots before it closes, ✖ hides it |
 | `/weekend` | everything on Luma within 60 km of you this Saturday and Sunday (meetups, talks, workshops, free or paid), your topics marked 🎯; also sent every Friday at 6 pm |
+| send Luma links of events you went to | saved as events you liked: their organisers are followed (new events from them, near you or online, always come through) and Groq picks new Luma events that are the same kind, with a one-line reason; `/taste` shows them, `/taste unfollow <name>` stops one |
 | `/events check` `/events where online chennai` `/events near chennai` `/events topics ai, web` `/events status` | check now, change the filters, see what each site returned |
 | `/me <a few lines about you>` | studies, projects, goals; used for the "For you" and "Done for you" parts |
 
