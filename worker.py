@@ -49,6 +49,9 @@ GEMINI_MODELS = [m.strip() for m in os.getenv(
     "GEMINI_MODEL", "gemini-3.6-flash,gemini-3.5-flash,gemini-flash-latest,gemini-3.5-flash-lite").split(",") if m.strip()]
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_MAX_MB = 15          # inline video limit we allow; bigger reels are shrunk first
+GEMINI_TIMEOUT_S = 90       # free tier can be slow; past this, hand the reel to Groq
+# which engine goes first when both keys are set: "groq" (fast, default) or "gemini" (watches the video)
+PRIMARY = os.getenv("PRIMARY", "groq").strip().lower()
 _gemini_blocked = ""        # set when Google refuses the key itself; Gemini is skipped until restart
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
 SCREEN_WORDS = 15           # or this many words of on-screen text
@@ -459,14 +462,21 @@ def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str
              {"text": prompt}]
     errors = []
     for model in models or GEMINI_MODELS:
-        for use_schema in (True, False):   # fall back to plain JSON mode if the schema is refused
+        for use_schema, fast in ((True, True), (True, False), (False, False)):
+            # fast = low video resolution + little thinking (much quicker); dropped if the model refuses them
             config = {"temperature": 0, "responseMimeType": "application/json"}
             if use_schema:
                 config["responseJsonSchema"] = GEMINI_SCHEMA
+            if fast:
+                config["mediaResolution"] = "MEDIA_RESOLUTION_LOW"
+                config["thinkingConfig"] = {"thinkingLevel": "low"}
             body = {"contents": [{"parts": parts}], "generationConfig": config}
             for attempt in range(2):
-                r = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": GEMINI_API_KEY},
-                                  json=body, timeout=180)
+                try:
+                    r = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": GEMINI_API_KEY},
+                                      json=body, timeout=GEMINI_TIMEOUT_S)
+                except requests.Timeout:
+                    raise RuntimeError(f"Gemini {model} took over {GEMINI_TIMEOUT_S} s")
                 if r.status_code != 429 or "limit: 0" in r.text:
                     break  # "limit: 0" = this model has no free quota on your key: don't wait, try the next
                 print(f"  gemini {model} rate limit, waiting 20 s")
@@ -482,7 +492,8 @@ def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str
                 for key in GEMINI_SCHEMA["required"]:   # plain JSON mode may skip fields
                     record.setdefault(key, [] if GEMINI_SCHEMA["properties"][key].get("type") == "array" else None)
                 return record, model
-            errors.append(f"{model}{'' if use_schema else ' (no schema)'}: {r.status_code} {r.text[:120]}")
+            errors.append(f"{model}{'' if use_schema else ' (no schema)'}{' fast' if fast else ''}: "
+                          f"{r.status_code} {r.text[:120]}")
             if r.status_code in (404, 429) or "not found" in r.text.lower():
                 break  # this model is unavailable on your key: try the next one
     raise RuntimeError("Gemini failed: " + " | ".join(errors[-3:]))
@@ -691,7 +702,7 @@ def process(entry: dict) -> None:
     started = time.time()
     who = f" from {uploader}" if uploader else ""
 
-    if GEMINI_API_KEY and not _gemini_blocked:
+    if GEMINI_API_KEY and not _gemini_blocked and (PRIMARY == "gemini" or not GROQ_API_KEY):
         gbar = Progress(who, ["Sending the video to Gemini", "Gemini is watching and writing your notes"])
         try:
             gbar.step_done(f"{video.stat().st_size / 1e6:.1f} MB", next_bar="usually 10-30 s")
@@ -769,8 +780,10 @@ _failures: dict[str, int] = {}
 
 
 def main() -> None:
-    online = (f"Gemini {GEMINI_MODELS[0]} first, " if GEMINI_API_KEY else "") + \
-             (f"Groq {GROQ_MODEL} as backup, " if GROQ_API_KEY else "")
+    gemini_first = GEMINI_API_KEY and (PRIMARY == "gemini" or not GROQ_API_KEY)
+    online = (f"Gemini {GEMINI_MODELS[0]} first, Groq {GROQ_MODEL} as backup, " if gemini_first and GROQ_API_KEY
+              else f"Gemini {GEMINI_MODELS[0]} first, " if gemini_first
+              else f"Groq {GROQ_MODEL} first, " if GROQ_API_KEY else "")
     print(f"Worker running: {online}local {LOCAL_MODEL} + whisper-{WHISPER_SIZE} otherwise. Ctrl+C to stop.")
     while True:
         for entry in pending():
