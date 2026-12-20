@@ -37,6 +37,9 @@ Code checks run on every result, whatever the model:
 | type any words | search your saved reels; results open in Instagram |
 | `/kinds` `/recent` | browse by kind, or newest first |
 | `/stats` | accuracy from your Right/Wrong ratings, average time |
+| `/slots weekdays 8:30pm-9:30pm, sat-sun 5pm-7pm` | your free time; reels are planned into it (deadlines first, then urgency, then oldest) |
+| `/today` `/week` | the plan; a reminder arrives when each slot starts, plus a morning plan at 8 am |
+| Done / Later / Skip buttons | mark a reel done, push it to your next slot, or drop it from the plan |
 | `/me <a few lines about you>` | studies, projects, goals; used for the "For you" and "Done for you" parts |
 
 `python eval.py --compare` runs Gemini, Groq and the local model on the same reels and writes a

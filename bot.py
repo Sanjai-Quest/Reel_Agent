@@ -15,10 +15,11 @@ import json
 import os
 import http.cookiejar
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
+import planner
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
@@ -393,6 +394,27 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await query.edit_message_text(f"\U0001f9e0 Q{n + 1}/{len(cards)}: {cards[n]['q']}\n\nA: {cards[n]['a']}",
                                           reply_markup=InlineKeyboardMarkup(nxt) if nxt else None)
         return
+    if action in ("done", "later", "skip"):
+        title = record.get("topic", rid)
+        if action == "done":
+            planner.set_task(rid, "done")
+            note, toast = f"\u2705 done: {title}", "Marked done."
+        elif action == "skip":
+            planner.set_task(rid, "skipped")
+            note, toast = f"\U0001f5d1 skipped: {title}", "Skipped. It stays searchable."
+        else:
+            now = datetime.now()
+            current = planner.window_now(planner.load_slots()[0], now)
+            planner.set_task(rid, "todo", not_before=current[1] if current else now + timedelta(minutes=1))
+            slot = planner.slot_of(rid, now)
+            where = planner.when(slot["start"], now) if slot else "no free slot yet (add time with /slots)"
+            note, toast = f"\u23ed moved: {title} -> {where}", f"Moved to {where}"
+        await query.answer(toast[:190])
+        try:
+            await query.edit_message_text(f"{query.message.text}\n{note}", reply_markup=query.message.reply_markup)
+        except Exception:
+            pass  # message unchanged or too old to edit
+        return
     if action == "ok":
         save_label(rid, predicted, predicted)
         await query.answer("Saved as right.")
@@ -435,6 +457,82 @@ async def on_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(l for l in lines if l is not None))
 
 
+# ---------- time slots ----------
+
+SLOTS_HELP = ("Tell me when you're free each week, for example:\n"
+              "/slots weekdays 8:30pm-9:30pm, sat-sun 5pm-7pm\n"
+              "/slots mon wed fri 7-8pm, sunday 10am-12pm")
+
+
+async def on_slots(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    text = update.message.text.partition(" ")[2].strip()
+    if not text:
+        slots, is_default = planner.load_slots()
+        head = "Your free time (default, not set yet):" if is_default else "Your free time:"
+        await update.message.reply_text(f"{head}\n{planner.describe_slots(slots)}\n\n{SLOTS_HELP}")
+        return
+    try:
+        slots = planner.parse_slots(text)
+    except ValueError as exc:
+        await update.message.reply_text(f"I couldn't read that: {exc}\n\n{SLOTS_HELP}")
+        return
+    planner.save_slots(slots)
+    p = planner.plan()
+    n = len(p["assignments"])
+    msg = f"Saved:\n{planner.describe_slots(slots)}\n\n{n} reel{'s' if n != 1 else ''} planned in the next 2 weeks."
+    if p["unplanned"]:
+        msg += f" {len(p['unplanned'])} don't fit yet."
+    await update.message.reply_text(msg + " See /week.")
+
+
+def plan_lines(assignments: list[dict], now: datetime, group_by_day: bool) -> list[str]:
+    lines, last_day = [], None
+    for a in assignments:
+        day, time_ = planner.when(a["start"], now).rsplit(" ", 2)[0], planner.when(a["start"], now).split(" ")[-2:]
+        if group_by_day and day != last_day:
+            lines += ["", f"\U0001f4c5 {day}"]
+            last_day = day
+        due = f"  \u2757due {a['deadline']}" if a.get("deadline") else ""
+        lines.append(f"\u2022 {' '.join(time_)}: {a['title']} ({a['minutes']} min){due}")
+    return lines
+
+
+async def on_today(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    now = datetime.now()
+    p = planner.plan(now)
+    today = [a for a in p["assignments"] if a["start"].date() == now.date()]
+    if not today:
+        nxt = p["assignments"][0] if p["assignments"] else None
+        tail = f"\nNext: {planner.when(nxt['start'], now)}: {nxt['title']}" if nxt else ""
+        await update.message.reply_text("Nothing planned for today." + tail)
+        return
+    rows = [[InlineKeyboardButton(f"\U0001f4d6 {a['title']}"[:40], callback_data=f"notes:{a['id']}"),
+             InlineKeyboardButton("\u2705", callback_data=f"done:{a['id']}"),
+             InlineKeyboardButton("\u23ed", callback_data=f"later:{a['id']}")] for a in today]
+    await update.message.reply_text("\n".join(["Today:"] + plan_lines(today, now, False)),
+                                    reply_markup=InlineKeyboardMarkup(rows))
+
+
+async def on_week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    now = datetime.now()
+    p = planner.plan(now)
+    week = [a for a in p["assignments"] if a["start"] < now + timedelta(days=7)]
+    lines = ["Your next 7 days:"] + (plan_lines(week, now, True) or ["", "Nothing planned."])
+    if p["unplanned"]:
+        lines += ["", "\u26a0\ufe0f Doesn't fit yet:"] + [f"\u2022 {u['title']}: {u['reason']}" for u in p["unplanned"][:8]]
+        lines.append("Add time with /slots, or skip some reels.")
+    _, is_default = planner.load_slots()
+    if is_default:
+        lines += ["", "(Using default free time. Set yours with /slots.)"]
+    await update.message.reply_text("\n".join(lines)[:4000])
+
+
 async def on_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/me <text> saves who you are (used for the 'For you' and 'Done for you' parts); /me alone shows it."""
     if update.effective_user.id != OWNER_ID:
@@ -452,6 +550,9 @@ async def on_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def set_menu(app: Application) -> None:
     await app.bot.set_my_commands([
+        BotCommand("today", "What's planned today"),
+        BotCommand("week", "Your plan for the next 7 days"),
+        BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
         BotCommand("recent", "Latest processed reels"),
         BotCommand("kinds", "Browse reels by kind"),
         BotCommand("find", "Search saved reels, e.g. /find rag"),
@@ -467,6 +568,9 @@ def main() -> None:
     app.add_handler(CommandHandler("recent", on_recent))
     app.add_handler(CommandHandler("kinds", on_kinds))
     app.add_handler(CommandHandler("me", on_me))
+    app.add_handler(CommandHandler("slots", on_slots))
+    app.add_handler(CommandHandler("today", on_today))
+    app.add_handler(CommandHandler("week", on_week))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, on_message))
     print("Bot running. Send a reel link, or type words to search. Ctrl+C to stop.")

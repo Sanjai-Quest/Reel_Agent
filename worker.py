@@ -28,6 +28,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
+import planner
 import requests
 from dotenv import load_dotenv
 
@@ -60,6 +61,7 @@ OCR_WIDTH = 480             # smaller frames read faster; reel text is large
 OCR_BUDGET_S = 40           # stop reading the screen after this long, keep what was found
 POLL_SECONDS = 20
 
+DIGEST_TIME = os.getenv("DIGEST_TIME", "08:00")   # morning plan message (sent once, before noon)
 DATA = Path("data")
 INBOX = DATA / "inbox.jsonl"
 RESULTS = DATA / "results"
@@ -651,6 +653,10 @@ def result_text(record: dict) -> str:
         extras.append("quiz")
     if extras:
         lines.append("Inside: " + " \u00b7 ".join(extras))
+    if record.get("planned_for"):
+        lines.append(f"\U0001f4c5 Planned: {record['planned_for']}")
+    elif record.get("plan_note"):
+        lines.append(f"\U0001f4c5 {record['plan_note']}")
     model = str(record.get("model", ""))
     engine = "Gemini" if model.startswith("gemini") else "Groq" if model.startswith("groq") else "local"
     if record.get("processing_s"):
@@ -663,9 +669,15 @@ def notify(record: dict, message_id: int | None = None) -> bool:
     rows = []
     if any(record.get(k) for k in ("lesson", "key_points", "items", "steps", "code", "for_you")):
         rows.append([{"text": "\U0001f4d6 Full notes", "callback_data": f"notes:{record['id']}"}])
+    if record.get("kind") not in planner.NOT_PLANNED_KINDS:
+        rows.append([
+            {"text": "\u2705 Done", "callback_data": f"done:{record['id']}"},
+            {"text": "\u23ed Later", "callback_data": f"later:{record['id']}"},
+            {"text": "\U0001f5d1 Skip", "callback_data": f"skip:{record['id']}"},
+        ])
     rows.append([
-        {"text": "\u2705 Right", "callback_data": f"ok:{record['id']}"},
-        {"text": "\u274c Wrong kind", "callback_data": f"bad:{record['id']}"},
+        {"text": "\U0001f44d Right kind", "callback_data": f"ok:{record['id']}"},
+        {"text": "\U0001f44e Wrong kind", "callback_data": f"bad:{record['id']}"},
     ])
     buttons = {"inline_keyboard": rows}
     payload = {"text": result_text(record), "reply_markup": buttons}
@@ -762,8 +774,20 @@ def finish(record: dict, entry: dict, caption: str, uploader: str, seconds: floa
         "processing_s": round(time.time() - started, 1),
     })
     record["urgency"] = urgency(record)
+    path = RESULTS / f"{rid}.json"
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        slot = planner.slot_of(rid)
+        if slot:
+            record["planned_for"] = f"{planner.when(slot['start'])} ({slot['minutes']} min)"
+        elif record.get("kind") not in planner.NOT_PLANNED_KINDS and record["urgency"] != "expired":
+            missed = next((u for u in planner.plan()["unplanned"] if u["id"] == rid), None)
+            if missed:
+                record["plan_note"] = f"Not planned: {missed['reason']}. Add time with /slots"
+    except Exception as exc:  # planning must never block the result
+        print(f"  planning failed: {exc}")
     record["notified"] = notify(record, msg)
-    (RESULTS / f"{rid}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[done] {rid}  {record['kind']}  {record['urgency']}  {record['processing_s']} s")
 
 
@@ -773,6 +797,54 @@ def resend_unnotified() -> None:
         if not record.get("notified") and notify(record):
             record["notified"] = True
             path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def item_buttons(assignments: list[dict]) -> dict:
+    rows = []
+    for i, a in enumerate(assignments, 1):
+        rows.append([{"text": f"\U0001f4d6 {i}. {a['title']}"[:40], "callback_data": f"notes:{a['id']}"},
+                     {"text": "\u2705", "callback_data": f"done:{a['id']}"},
+                     {"text": "\u23ed", "callback_data": f"later:{a['id']}"}])
+    return {"inline_keyboard": rows}
+
+
+def send_reminders() -> None:
+    """Called every loop: a message when a slot starts, and a morning plan once a day."""
+    now = datetime.now()
+    slots, _ = planner.load_slots()
+    done = planner.load_reminded()
+    current = planner.window_now(slots, now)
+    if current:
+        key = f"slot:{current[1].isoformat(timespec='minutes')}"
+        if key not in done:
+            items = [a for a in planner.plan(now)["assignments"] if current[0] <= a["start"] < current[1]]
+            if items:
+                total = sum(a["minutes"] for a in items)
+                lines = [f"\u23f0 Your slot is now, until {planner.when(current[1], now).split(' ', 1)[1]} "
+                         f"({total} min planned):"]
+                lines += [f"{i}. {a['title']} ({a['minutes']} min)" for i, a in enumerate(items, 1)]
+                lines.append("\nTap a title for its notes, \u2705 when done, \u23ed to move it to your next slot.")
+                if tg("sendMessage", {"text": "\n".join(lines), "reply_markup": item_buttons(items)}):
+                    planner.mark_reminded(key)
+            else:
+                planner.mark_reminded(key)  # nothing planned: stay quiet
+    digest_key = f"digest:{now.date().isoformat()}"
+    if now.strftime("%H:%M") >= DIGEST_TIME and now.hour < 12 and digest_key not in done:
+        p = planner.plan(now)
+        today = [a for a in p["assignments"] if a["start"].date() == now.date()]
+        soon = [a for a in p["assignments"] if a.get("deadline") and a["start"].date() > now.date()][:3]
+        lines = ["\u2600\ufe0f Today's plan"]
+        lines += [f"\u2022 {planner.when(a['start'], now).split(' ', 1)[1]}: {a['title']} ({a['minutes']} min)"
+                  for a in today] or ["\u2022 Nothing planned today. Enjoy the free time."]
+        if soon:
+            lines += ["", "Deadlines coming up:"] + [f"\u2022 {a['title']}: due {a['deadline']}" for a in soon]
+        if p["unplanned"]:
+            lines += ["", f"\u26a0\ufe0f {len(p['unplanned'])} reel(s) don't fit your slots. See /week or add time with /slots."]
+        payload = {"text": "\n".join(lines)}
+        if today:
+            payload["reply_markup"] = item_buttons(today)
+        if tg("sendMessage", payload):
+            planner.mark_reminded(digest_key)
 
 
 MAX_TRIES = 3
@@ -800,6 +872,10 @@ def main() -> None:
                     tg("sendMessage", {"text": f"\u26a0\ufe0f Couldn't process {rid} after {MAX_TRIES} tries: "
                                                f"{str(exc)[:200]}\nIt will be retried after a restart."})
         resend_unnotified()
+        try:
+            send_reminders()
+        except Exception as exc:
+            print(f"[reminders] {exc}")
         time.sleep(POLL_SECONDS)
 
 
