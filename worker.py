@@ -979,11 +979,16 @@ def main() -> None:
         print(f"Worker running (cloud): {online}no local models. Ctrl+C to stop.")
     else:
         print(f"Worker running: {online}local {LOCAL_MODEL} + whisper-{WHISPER_SIZE} otherwise. Ctrl+C to stop.")
+    threading.Thread(target=housekeeping, daemon=True, name="housekeeping").start()
+    waiting_before: list[str] = []
     while True:
-        for entry in pending():
+        queue = [e for e in pending() if _failures.get(e["id"], 0) < MAX_TRIES]
+        ids = [e["id"] for e in queue]
+        if ids and ids != waiting_before:
+            print(f"[queue] {len(ids)} waiting: {', '.join(ids[:5])}")
+        waiting_before = ids
+        for entry in queue:
             rid = entry["id"]
-            if _failures.get(rid, 0) >= MAX_TRIES:
-                continue  # gave up on this one until the worker restarts
             print(f"[start] {rid}")
             try:
                 process(entry)
@@ -993,17 +998,25 @@ def main() -> None:
                 if _failures[rid] == MAX_TRIES:
                     tg("sendMessage", {"text": f"\u26a0\ufe0f Couldn't process {rid} after {MAX_TRIES} tries: "
                                                f"{str(exc)[:200]}\nIt will be retried after a restart."})
-        resend_unnotified()
-        try:
-            send_reminders()
-        except Exception as exc:
-            print(f"[reminders] {exc}")
-        try:
-            check_events()
-            check_weekend()
-            check_last_call()
-        except Exception as exc:
-            print(f"[events] {exc}")
+        time.sleep(5)   # reels never wait behind reminders or the events radar
+
+
+def housekeeping() -> None:
+    """Reminders, events radar, deadline nudges and resending missed cards, on their own thread,
+    so a slow website or Telegram hiccup can never hold up a reel. Slow steps are logged."""
+    import traceback
+    tasks = [("resend", resend_unnotified), ("reminders", send_reminders), ("events", check_events),
+             ("weekend", check_weekend), ("last call", check_last_call)]
+    while True:
+        for name, task in tasks:
+            started = time.time()
+            try:
+                task()
+            except Exception:
+                print(f"[{name}] failed:\n{traceback.format_exc(limit=3)}")
+            took = time.time() - started
+            if took > 20:
+                print(f"[{name}] took {took:.0f} s")
         time.sleep(POLL_SECONDS)
 
 
