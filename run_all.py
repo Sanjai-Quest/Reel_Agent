@@ -20,6 +20,19 @@ DIR = Path(__file__).resolve().parent
 os.chdir(DIR)
 load_dotenv(DIR / ".env")
 
+# Keep the laptop cool and usable: everything Reel Agent starts (bot, worker, ffmpeg, OCR)
+# inherits a below-normal priority and is limited to a share of the CPU cores.
+CPU_SHARE = float(os.getenv("CPU_SHARE", "0.5"))
+try:
+    import psutil
+    _me = psutil.Process()
+    _cores = list(range(psutil.cpu_count() or 1))
+    _me.cpu_affinity(_cores[: max(2, int(len(_cores) * CPU_SHARE))])
+    if hasattr(psutil, "BELOW_NORMAL_PRIORITY_CLASS"):
+        _me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+except Exception:
+    pass  # psutil missing or not allowed: run normally
+
 LOGS = DIR / "data" / "logs"
 LOGS.mkdir(parents=True, exist_ok=True)
 SCRIPTS = ["bot.py", "worker.py"]

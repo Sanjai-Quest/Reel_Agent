@@ -45,9 +45,9 @@ GROQ_WHISPER = os.getenv("GROQ_WHISPER", "whisper-large-v3-turbo")
 GROQ_URL = "https://api.groq.com/openai/v1"
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
 SCREEN_WORDS = 15           # or this many words of on-screen text
-OCR_MAX_FRAMES = 12         # one frame every ~2 s, at most this many
-OCR_WIDTH = 540             # smaller frames read faster; reel text is large
-OCR_BUDGET_S = 45           # stop reading the screen after this long, keep what was found
+OCR_MAX_FRAMES = 8          # one frame every ~2 s, at most this many
+OCR_WIDTH = 480             # smaller frames read faster; reel text is large
+OCR_BUDGET_S = 40           # stop reading the screen after this long, keep what was found
 POLL_SECONDS = 20
 
 DATA = Path("data")
@@ -262,7 +262,15 @@ def ask_groq(caption: str, uploader: str, transcript: str, model: str = GROQ_MOD
         "response_format": {"type": "json_schema",
                             "json_schema": {"name": "reel", "strict": True, "schema": SCHEMA}},
     }
-    r = requests.post(f"{GROQ_URL}/chat/completions", headers=groq_headers(), json=body, timeout=90)
+    for attempt in range(3):
+        r = requests.post(f"{GROQ_URL}/chat/completions", headers=groq_headers(), json=body, timeout=90)
+        if r.status_code != 429:
+            break
+        # free tier limit (tokens per minute): wait as Groq asks instead of falling back to the slower local model
+        wait = re.search(r"try again in ([\d.]+)s", r.text)
+        seconds = min(60.0, float(r.headers.get("retry-after") or (wait.group(1) if wait else 20)) + 1)
+        print(f"  groq rate limit, waiting {seconds:.0f} s (try {attempt + 1}/3)")
+        time.sleep(seconds)
     if not r.ok:
         raise RuntimeError(f"Groq {r.status_code}: {r.text[:200]}")
     return json.loads(r.json()["choices"][0]["message"]["content"])
