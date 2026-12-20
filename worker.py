@@ -43,6 +43,12 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_WHISPER = os.getenv("GROQ_WHISPER", "whisper-large-v3-turbo")
 GROQ_URL = "https://api.groq.com/openai/v1"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# tried in order until one works on your key (model names change often; override in .env)
+GEMINI_MODELS = [m.strip() for m in os.getenv(
+    "GEMINI_MODEL", "gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3-flash-preview").split(",") if m.strip()]
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_MAX_MB = 15          # inline video limit we allow; bigger reels are shrunk first
 TALKING_WORDS = 40          # at or above this many spoken words, skip images
 SCREEN_WORDS = 15           # or this many words of on-screen text
 OCR_MAX_FRAMES = 8          # one frame every ~2 s, at most this many
@@ -419,6 +425,78 @@ def check_text_fields(record: dict, text: str) -> dict:
     return record
 
 
+# ---------- Gemini: watches the video itself (picture + sound), no OCR or Whisper needed ----------
+
+GEMINI_SCHEMA = {
+    **SCHEMA,
+    "properties": {"heard": {"type": "string"}, "seen": {"type": "string"}, **SCHEMA["properties"]},
+    "required": ["heard", "seen"] + SCHEMA["required"],
+}
+
+GEMINI_INTRO = """You can WATCH and HEAR this reel. Before anything else fill:
+- heard: a verbatim transcript of everything spoken (empty string if nobody speaks)
+- seen: every piece of text shown on screen, verbatim, one line each, in order (empty string if none)
+Everything you mark as FROM THE REEL must be backed by what you heard or saw.
+In the instructions below, "the caption, transcript, on-screen text and frames" means the caption plus the video itself.
+
+"""
+
+
+def video_for_gemini(video: Path, out_dir: Path) -> bytes:
+    """Reels are usually a few MB; shrink anything too big to send inline."""
+    if video.stat().st_size <= GEMINI_MAX_MB * 1024 * 1024:
+        return video.read_bytes()
+    small = out_dir / "small.mp4"
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vf", "scale=-2:480", "-r", "15",
+         "-c:v", "libx264", "-crf", "32", "-preset", "veryfast", "-c:a", "aac", "-b:a", "64k", str(small)])
+    return small.read_bytes()
+
+
+def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str] | None = None) -> tuple[dict, str]:
+    prompt = GEMINI_INTRO + build_prompt(caption, uploader, "(you can hear it in the video)", "(you can see it in the video)")
+    parts = [{"inline_data": {"mime_type": "video/mp4", "data": base64.b64encode(video_bytes).decode()}},
+             {"text": prompt}]
+    errors = []
+    for model in models or GEMINI_MODELS:
+        for use_schema in (True, False):   # fall back to plain JSON mode if the schema is refused
+            config = {"temperature": 0, "responseMimeType": "application/json"}
+            if use_schema:
+                config["responseJsonSchema"] = GEMINI_SCHEMA
+            body = {"contents": [{"parts": parts}], "generationConfig": config}
+            for attempt in range(2):
+                r = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": GEMINI_API_KEY},
+                                  json=body, timeout=180)
+                if r.status_code != 429:
+                    break
+                print(f"  gemini {model} rate limit, waiting 20 s")
+                time.sleep(20)
+            if r.ok:
+                data = r.json()
+                texts = [p.get("text", "") for p in data["candidates"][0]["content"]["parts"] if not p.get("thought")]
+                record = json.loads("".join(texts))
+                for key in GEMINI_SCHEMA["required"]:   # plain JSON mode may skip fields
+                    record.setdefault(key, [] if GEMINI_SCHEMA["properties"][key].get("type") == "array" else None)
+                return record, model
+            errors.append(f"{model}{'' if use_schema else ' (no schema)'}: {r.status_code} {r.text[:120]}")
+            if r.status_code in (404, 429) or "not found" in r.text.lower():
+                break  # this model is unavailable on your key: try the next one
+    raise RuntimeError("Gemini failed: " + " | ".join(errors[-3:]))
+
+
+def classify_gemini(video: Path, caption: str, uploader: str, model: str | None = None) -> dict:
+    """Gemini watches the reel; the same code checks then run against what it heard and saw."""
+    with tempfile.TemporaryDirectory() as tmp:
+        data = video_for_gemini(video, Path(tmp))
+    record, used = ask_gemini(data, caption, uploader, [model] if model else None)
+    heard, seen = record.pop("heard", "") or "", record.pop("seen", "") or ""
+    record["kind"] = record.get("kind") if record.get("kind") in KINDS else "other"
+    text = f"{caption}\n{heard}\n{seen}"
+    for check in (check_deadline, check_links, check_items, check_code, check_text_fields):
+        record = check(record, text)
+    record.update({"engine": f"gemini:{used}", "transcript": heard, "screen_text": seen})
+    return record
+
+
 def classify(caption: str, uploader: str, transcript: str, frames: list[str], model: str | None = None,
              screen: str = "") -> dict:
     """Model call plus every code check. Used by the worker and by eval.py.
@@ -477,11 +555,12 @@ class Progress:
     STEPS = ["Reading the text on screen", "Listening to the audio", "Writing your notes"]
     TICK_S = 4
 
-    def __init__(self, who: str):
+    def __init__(self, who: str, steps: list[str] | None = None):
+        self.STEPS = steps or self.STEPS
         self.who = who
         self.started = time.time()
         self.current = 0
-        self.notes = ["", "", ""]
+        self.notes = [""] * len(self.STEPS)
         self.bar = ""
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -556,7 +635,8 @@ def result_text(record: dict) -> str:
         extras.append("quiz")
     if extras:
         lines.append("Inside: " + " \u00b7 ".join(extras))
-    engine = "Groq" if str(record.get("model", "")).startswith("groq") else "local"
+    model = str(record.get("model", ""))
+    engine = "Gemini" if model.startswith("gemini") else "Groq" if model.startswith("groq") else "local"
     if record.get("processing_s"):
         lines.append(f"\u23f1 {record['processing_s']:.0f} s ({engine})")
     return "\n".join(lines)
@@ -605,6 +685,24 @@ def process(entry: dict) -> None:
 
     started = time.time()
     who = f" from {uploader}" if uploader else ""
+
+    if GEMINI_API_KEY:
+        gbar = Progress(who, ["Sending the video to Gemini", "Gemini is watching and writing your notes"])
+        try:
+            gbar.step_done(f"{video.stat().st_size / 1e6:.1f} MB", next_bar="usually 10-30 s")
+            record = classify_gemini(video, caption, uploader)
+            msg = gbar.stop()
+            seconds = duration_of(video)
+            print(f"  gemini {time.time() - started:.0f}s ({record['engine']})")
+            finish(record, entry, caption, uploader, seconds, started, msg, heard_by="gemini", frames_used=0)
+            return
+        except Exception as exc:
+            print(f"  gemini failed, using backup: {str(exc)[:200]}")
+            old = gbar.stop()
+            if old is not None:
+                tg("editMessageText", {"message_id": old,
+                                       "text": "\u21aa\ufe0f Gemini couldn't take this one, switching to the backup engine..."})
+
     bar = Progress(who)
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -633,11 +731,17 @@ def process(entry: dict) -> None:
     msg = bar.stop()
     print(f"  media {t_media - started:.0f}s | ocr {t_ocr - t_media:.0f}s | whisper {t_whisper - t_ocr:.0f}s "
           f"({heard_by}) | llm {t_llm - t_whisper:.0f}s ({record['engine']})")
+    record.update({"transcript": transcript, "screen_text": screen})
+    finish(record, entry, caption, uploader, seconds, started, msg, heard_by=heard_by, frames_used=len(frames))
+
+
+def finish(record: dict, entry: dict, caption: str, uploader: str, seconds: float, started: float,
+           msg: int | None, heard_by: str, frames_used: int) -> None:
+    rid = entry["id"]
     record.update({
         "id": rid, "url": entry["url"], "uploader": uploader, "duration_s": round(seconds, 1),
-        "transcript": transcript, "caption": caption, "screen_text": screen,
-        "model": record["engine"], "transcribed_by": heard_by,
-        "frames_used": len(frames),
+        "caption": caption, "model": record["engine"], "transcribed_by": heard_by,
+        "frames_used": frames_used,
         "processed_at": datetime.now().isoformat(timespec="seconds"),
         "processing_s": round(time.time() - started, 1),
     })
@@ -660,7 +764,8 @@ _failures: dict[str, int] = {}
 
 
 def main() -> None:
-    online = f"Groq {GROQ_MODEL} when online, " if GROQ_API_KEY else "no GROQ_API_KEY (local only), "
+    online = (f"Gemini {GEMINI_MODELS[0]} first, " if GEMINI_API_KEY else "") + \
+             (f"Groq {GROQ_MODEL} as backup, " if GROQ_API_KEY else "")
     print(f"Worker running: {online}local {LOCAL_MODEL} + whisper-{WHISPER_SIZE} otherwise. Ctrl+C to stop.")
     while True:
         for entry in pending():

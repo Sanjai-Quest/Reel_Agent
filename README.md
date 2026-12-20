@@ -10,8 +10,9 @@ turns it into a lesson good enough that you don't need to rewatch it:
 - **done for you**: a draft, template, checklist or starter code it writes for you
 - **related reels** you saved before, and a **quiz** so it sticks
 
-Runs on a laptop. Uses Groq when online and a local model (Qwen3.5 4B via Ollama)
-when offline.
+Runs on a laptop. Engines, in order: **Gemini** watches the video itself (picture and
+sound); if it fails, **Groq** works from OCR + Whisper text; offline, a **local model**
+(Qwen3.5 4B via Ollama). `python eval.py --compare` runs all three on the same reels.
 
 ## How it works
 
@@ -38,8 +39,9 @@ Code checks run on every result, whatever the model:
 | `/stats` | accuracy from your Right/Wrong ratings, average time |
 | `/me <a few lines about you>` | studies, projects, goals; used for the "For you" and "Done for you" parts |
 
-`python eval.py` re-runs every rated reel and reports accuracy. Run it after any change
-to the prompt or model; `--model groq:openai/gpt-oss-120b` or `--model gemma4:e4b` to compare.
+`python eval.py --compare` runs Gemini, Groq and the local model on the same reels and writes a
+side-by-side report to `data/eval/` (`--no-local` to skip the slow one, `--limit 5` for fewer reels).
+`python eval.py --model gemini` (or `groq:...`, or an Ollama model) checks one engine against your ratings.
 
 ## Setup (Windows)
 
@@ -56,7 +58,9 @@ ollama pull qwen3.5:4b
 BOT_TOKEN=...          # from @BotFather
 OWNER_ID=...           # the bot tells you on first message
 COOKIES_FILE=cookies.txt
-GROQ_API_KEY=...       # optional; without it everything runs locally
+GEMINI_API_KEY=...     # optional, main engine (free key at aistudio.google.com/apikey)
+GROQ_API_KEY=...       # optional, backup engine
+GEMINI_MODEL=...       # optional, comma list of Gemini models to try in order
 ```
 
 `cookies.txt` comes from a spare Instagram account:
