@@ -367,9 +367,50 @@ def notes_buttons(r: dict) -> InlineKeyboardMarkup | None:
         acts.append(InlineKeyboardButton("\U0001f6e1 Check sites", callback_data=f"site:{r['id']}"))
     if acts:
         rows.append(acts)
+    if r.get("source") == "events_radar" and r.get("radar") == "interested":
+        rows.append([InlineKeyboardButton("\U0001f4dd Registration kit", callback_data=f"kit:{r['id']}")])
     for other in related(r):
         rows.append([InlineKeyboardButton(f"\U0001f517 Related: {button_label(other)}"[:64], url=other["url"])])
     return InlineKeyboardMarkup(rows) if rows else None
+
+
+def event_status(r: dict) -> str:
+    """Where a starred event stands in your plan, in words."""
+    if planner.load_tasks().get(r["id"], {}).get("status") == "done":
+        return "\u2705 done"
+    slot = planner.slot_of(r["id"])
+    if slot:
+        return f"\U0001f4c5 {planner.when(slot['start'])} ({slot['minutes']} min)"
+    return "\u26a0\ufe0f no free slot before it closes (add time with /slots)"
+
+
+def closes_text(r: dict) -> str:
+    if r.get("starts"):
+        st = datetime.fromisoformat(r["starts"])
+        return f"happens {planner.when(st)}"
+    due = datetime.strptime(r["deadline"], "%Y-%m-%d").date()
+    days = (due - datetime.now().date()).days
+    left = "today" if days <= 0 else "tomorrow" if days == 1 else f"in {days} days"
+    return f"closes {due:%a %d %b} ({left})"
+
+
+def event_buttons(r: dict) -> InlineKeyboardMarkup:
+    rid = r["id"]
+    rows = [[InlineKeyboardButton("\U0001f517 Open event page", url=r["url"])],
+            [InlineKeyboardButton("\U0001f4dd Registration kit", callback_data=f"kit:{rid}"),
+             InlineKeyboardButton("\U0001f4c5 Calendar", callback_data=f"ics:{rid}")],
+            [InlineKeyboardButton("\u2705 Registered", callback_data=f"done:{rid}"),
+             InlineKeyboardButton("\u21a9\ufe0f Unplan", callback_data=f"evun:{rid}")]]
+    return InlineKeyboardMarkup(rows)
+
+
+def planned_card(r: dict) -> str:
+    return (f"\u2b50 Planned: {r.get('topic', '')}\n"
+            f"{events.where_of(r)} \u00b7 {closes_text(r)}\n"
+            f"Your time for it: {event_status(r).lstrip(chr(0x1f4c5)).strip()}\n\n"
+            f"What to do then: {r.get('action', 'register on the event page')}. "
+            "The kit has your answers ready to copy. I'll remind you when the slot starts, "
+            "and again before it closes if it's still open. All starred events: /plans")
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -459,12 +500,34 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             planner.set_task(rid, "skipped")
             await query.answer("Dismissed.")
             return
-        events.set_radar(rid, "interested")
+        record = events.set_radar(rid, "interested") or record
         planner.set_task(rid, "todo")
         slot = planner.slot_of(rid)
         where = (f"{planner.when(slot['start'])} ({slot['minutes']} min)" if slot
                  else "no free slot before it closes (add time with /slots)")
-        await query.answer(f"Planned: {where}"[:190], show_alert=True)
+        await query.answer(f"Planned: {where}"[:190])
+        await query.message.reply_text(planned_card(record), reply_markup=event_buttons(record),
+                                       disable_web_page_preview=True)
+        return
+    if action == "evun":
+        events.set_radar(rid, "new")
+        await query.answer("Unplanned. It's still in /events.")
+        await query.message.reply_text(f"\u21a9\ufe0f Unplanned: {record.get('topic', '')}. "
+                                       "Tap \u2b50 Plan in /events to add it back.")
+        return
+    if action == "kit":
+        await query.answer("Writing your kit, about 10 seconds...")
+        if not record.get("kit"):
+            me = ME_FILE.read_text(encoding="utf-8").strip() if ME_FILE.exists() else ""
+            try:
+                record["kit"] = await asyncio.to_thread(actions.registration_kit, record, me)
+            except Exception as exc:
+                await query.message.reply_text(f"Couldn't write the kit: {str(exc)[:150]}")
+                return
+            (RESULTS / f"{rid}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        await query.message.reply_text(actions.kit_html(record, record["kit"]), parse_mode="HTML",
+                                       reply_markup=InlineKeyboardMarkup(
+                                           [[InlineKeyboardButton("\U0001f517 Open event page", url=record["url"])]]))
         return
     if action in ("done", "later", "skip"):
         title = record.get("topic", rid)
@@ -777,6 +840,35 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     raise ApplicationHandlerStop
 
 
+async def on_plans(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Everything you've starred, and when each one is planned."""
+    if update.effective_user.id != OWNER_ID:
+        return
+    tasks = planner.load_tasks()
+    starred = [r for r in events.open_events() if r.get("radar") == "interested"]
+    todo = [r for r in starred if tasks.get(r["id"], {}).get("status") != "done"]
+    done = [r for r in starred if tasks.get(r["id"], {}).get("status") == "done"]
+    now = datetime.now()
+    week = [a for a in planner.plan(now)["assignments"] if a["start"] < now + timedelta(days=7)
+            and not a["id"].startswith("ev_")]
+    lines = ["\u2b50 Your plans", ""]
+    rows = []
+    if todo:
+        lines.append("Starred events:")
+        for i, r in enumerate(todo, 1):
+            lines.append(f"\n{i}. {r.get('topic', '')}\n   {closes_text(r)}\n   {event_status(r)}")
+            rows.append([InlineKeyboardButton(f"\U0001f517 {i}", url=r["url"]),
+                         InlineKeyboardButton(f"\U0001f4dd Kit {i}", callback_data=f"kit:{r['id']}"),
+                         InlineKeyboardButton(f"\u2705 {i}", callback_data=f"done:{r['id']}")])
+    else:
+        lines.append("No starred events. Tap \u2b50 Plan in /events or /weekend to add one.")
+    if done:
+        lines += ["", "Registered: " + ", ".join(r.get("topic", "")[:40] for r in done)]
+    lines += ["", f"\U0001f3ac Reels planned in the next 7 days: {len(week)}. See /week for times."]
+    await update.message.reply_text("\n".join(lines)[:4000], disable_web_page_preview=True,
+                                    reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+
+
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not OWNER_ID:
         await update.message.reply_text(f"Your Telegram id is {update.effective_user.id}. "
@@ -799,6 +891,7 @@ async def set_menu(app: Application) -> None:
             app.bot_data["owner_name"] = ""
     await app.bot.set_my_commands([
         BotCommand("help", "How this bot works, and setup"),
+        BotCommand("plans", "Starred events and when they're planned"),
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
@@ -817,6 +910,7 @@ def main() -> None:
     app = Application.builder().token(BOT_TOKEN).post_init(set_menu).build()
     app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_handler(CommandHandler(["start", "help"], on_start))
+    app.add_handler(CommandHandler("plans", on_plans))
     app.add_handler(CommandHandler("stats", on_stats))
     app.add_handler(CommandHandler("find", on_find))
     app.add_handler(CommandHandler("recent", on_recent))

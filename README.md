@@ -42,6 +42,8 @@ Code checks run on every result, whatever the model:
 | Done / Later / Skip buttons | mark a reel done, push it to your next slot, or drop it from the plan |
 | 📅 / 🧪 / 🛡 under Full notes | calendar file for the deadline and slot, a Jupyter notebook from a coding reel, a domain-age and HTTPS check for sites a reel names |
 | `/events` | events radar: open hackathons from Devpost, Unstop and Devfolio, plus Luma events near you, that fit you (online or your cities, your topics), checked every morning at 9; ⭐ Plan fits one into your slots before it closes, ✖ hides it |
+| `/plans` | every event you starred, when it's planned, and buttons for its page, registration kit and ✅ registered |
+| ⭐ Plan on an event | a lasting "Planned" message with the slot and deadline, 🔗 event page, 📝 registration kit (bio, why-join, idea pitches, team names, skills and a checklist, written from `/me`, tap to copy), 📅 calendar, ✅ registered, ↩️ unplan. Starred events you haven't marked registered get a nudge at 8 pm the evening before they close and at 9 am on the day (meetups: 3 hours before), even outside your slots |
 | `/weekend` | everything on Luma within 60 km of you this Saturday and Sunday (meetups, talks, workshops, free or paid), your topics marked 🎯; also sent every Friday at 6 pm |
 | send Luma links of events you went to | saved as events you liked: their organisers are followed (new events from them, near you or online, always come through) and Groq picks new Luma events that are the same kind, with a one-line reason; `/taste` shows them, `/taste unfollow <name>` stops one |
 | `/events check` `/events where online chennai` `/events near chennai` `/events topics ai, web` `/events status` | check now, change the filters, see what each site returned |

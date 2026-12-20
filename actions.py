@@ -199,3 +199,69 @@ def check_sites(record: dict) -> str:
     lines += ["", "This only checks the domain itself. Never enter passwords or card details on a site you found "
                   "through a reel until you've confirmed it's the official one."]
     return "\n".join(lines)
+
+
+# ---------- 4. registration kit for a starred event ----------
+
+KIT_SCHEMA = {"type": "object", "properties": {
+    "short_bio": {"type": "string"},
+    "why_join": {"type": "string"},
+    "idea_pitches": {"type": "array", "items": {"type": "string"}},
+    "team_names": {"type": "array", "items": {"type": "string"}},
+    "skills": {"type": "string"},
+    "checklist": {"type": "array", "items": {"type": "string"}},
+}, "required": ["short_bio", "why_join", "idea_pitches", "team_names", "skills", "checklist"],
+    "additionalProperties": False}
+
+KIT_PROMPT = """You prepare a registration kit so a student can sign up for an event in two minutes of copy-paste.
+
+ABOUT THE STUDENT (the only facts you may use about them):
+{me}
+
+THE EVENT:
+{event}
+
+Write:
+- short_bio: 2 sentences, first person, plain and specific. Only facts from ABOUT THE STUDENT. If something
+  needed is missing, write [fill in: what] instead of inventing it.
+- why_join: 2-3 sentences, first person, tied to this event's themes and the student's real interests.
+- idea_pitches: 3 one-line project ideas that fit the event's themes and the student's skills.
+- team_names: 3 short team names, not cringe.
+- skills: one comma-separated line of the student's skills relevant here (only ones in ABOUT THE STUDENT).
+- checklist: 3-5 short things to check before registering (team size, eligibility, deadline, fee, rules),
+  phrased as questions to check on the event page. Don't claim facts about the event you weren't given.
+Plain language. No buzzwords like "passionate", "leverage", "cutting-edge"."""
+
+
+def registration_kit(record: dict, about_me: str) -> dict:
+    if not GROQ_API_KEY:
+        raise RuntimeError("needs GROQ_API_KEY in .env")
+    event = "\n".join([record.get("topic", ""), record.get("summary", "")] + (record.get("key_points") or []))
+    prompt = KIT_PROMPT.format(me=about_me or "(nothing yet: use [fill in: ...] for personal details)", event=event)
+    body = {"model": GROQ_MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.3,
+            "reasoning_effort": "low",
+            "response_format": {"type": "json_schema",
+                                "json_schema": {"name": "kit", "strict": True, "schema": KIT_SCHEMA}}}
+    r = requests.post(f"{GROQ_URL}/chat/completions", headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                      json=body, timeout=90)
+    if not r.ok:
+        raise RuntimeError(f"Groq {r.status_code}: {r.text[:150]}")
+    return json.loads(r.json()["choices"][0]["message"]["content"])
+
+
+def kit_html(record: dict, kit: dict) -> str:
+    """Telegram HTML: each answer in <code> so one tap copies it."""
+    from html import escape
+    def e(text: str) -> str:
+        return escape(text, quote=False)
+    out = [f"\U0001f4dd <b>Registration kit: {e(record.get('topic', ''))}</b>",
+           "Tap any grey block to copy it.", "",
+           "<b>Short bio</b>", f"<code>{e(kit['short_bio'])}</code>", "",
+           "<b>Why do you want to join?</b>", f"<code>{e(kit['why_join'])}</code>", "",
+           "<b>Skills</b>", f"<code>{e(kit['skills'])}</code>", "",
+           "<b>Idea pitches</b>"] + [f"{i}. <code>{e(p)}</code>" for i, p in enumerate(kit["idea_pitches"][:3], 1)]
+    out += ["", "<b>Team names</b>", " \u00b7 ".join(f"<code>{e(t)}</code>" for t in kit["team_names"][:3]), "",
+            "<b>Check on the page before you submit</b>"] + [f"\u2610 {e(c)}" for c in kit["checklist"][:5]]
+    if "[fill in" in " ".join([kit["short_bio"], kit["why_join"], kit["skills"]]):
+        out += ["", "Some parts say [fill in]. Tell me more with /me and tap the kit again for a better one."]
+    return "\n".join(out)[:4000]

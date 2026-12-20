@@ -901,6 +901,41 @@ def weekend_message(head: str) -> tuple[str, dict] | None:
     return text[:4000], {"inline_keyboard": rows}
 
 
+def check_last_call() -> None:
+    """Starred events you haven't marked done: one nudge the evening before they close, one on the day.
+    These come even outside your free-time slots, so a busy or sleepy evening doesn't cost you a deadline."""
+    now = datetime.now()
+    today = now.date()
+    done_tasks = planner.load_tasks()
+    sent = planner.load_reminded()
+    for r in events.open_events():
+        if r.get("radar") != "interested" or done_tasks.get(r["id"], {}).get("status") == "done":
+            continue
+        due = date.fromisoformat(r["deadline"])
+        if r.get("starts"):   # a meetup: 3 hours before it starts
+            start = datetime.fromisoformat(r["starts"])
+            nudges = [("lastcall:meet", start - timedelta(hours=3) <= now < start,
+                       f"\u23f0 Starts at {start:%I:%M %p}".replace(" 0", " ") + " today")]
+        else:
+            nudges = [("lastcall:eve", due == today + timedelta(days=1) and now.strftime("%H:%M") >= "20:00",
+                       "\u23f0 Closes tomorrow"),
+                      ("lastcall:day", due == today and now.strftime("%H:%M") >= "09:00",
+                       "\U0001f6a8 Closes today")]
+        for tag, due_now, head in nudges:
+            key = f"{tag}:{r['id']}"
+            if not due_now or key in sent:
+                continue
+            text = (f"{head}: {r.get('topic', '')}\n{events.where_of(r)}\n\n"
+                    "Not marked registered yet. Your kit is ready, so it's about 2 minutes. "
+                    "Tap \u2705 when you're in, and I'll stop reminding you.")
+            buttons = {"inline_keyboard": [
+                [{"text": "\U0001f517 Open event page", "url": r["url"]}],
+                [{"text": "\U0001f4dd Registration kit", "callback_data": f"kit:{r['id']}"},
+                 {"text": "\u2705 Registered", "callback_data": f"done:{r['id']}"}]]}
+            if tg("sendMessage", {"text": text, "reply_markup": buttons, "disable_web_page_preview": True}):
+                planner.mark_reminded(key)
+
+
 def check_weekend() -> None:
     """Friday evening: what's on near you this Saturday and Sunday."""
     if WEEKEND_TIME == "0":
@@ -954,6 +989,7 @@ def main() -> None:
         try:
             check_events()
             check_weekend()
+            check_last_call()
         except Exception as exc:
             print(f"[events] {exc}")
         time.sleep(POLL_SECONDS)
