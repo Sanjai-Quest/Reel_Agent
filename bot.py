@@ -1222,7 +1222,7 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if reply:
             await update.effective_message.reply_text(welcome.visitor_text(context.bot_data.get("owner_name", "")),
                                                       disable_web_page_preview=True)
-        if new:
+        if new and os.getenv("VISITOR_ALERTS", "1") != "0":
             who = f"@{user.username}" if user.username else (user.full_name or str(user.id))
             try:
                 await context.bot.send_message(OWNER_ID, f"\U0001f440 {who} opened your bot. They got the intro note.")
