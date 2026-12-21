@@ -1253,12 +1253,12 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                                       disable_web_page_preview=True)
         elif welcome.short_note_due(user.id):
             await update.effective_message.reply_text(welcome.SHORT_NOTE, disable_web_page_preview=True)
-        if new and os.getenv("VISITOR_ALERTS", "1") != "0":
+        if reply and os.getenv("VISITOR_ALERTS", "1") != "0":   # once a day per person, with the Allow button
             who = f"@{user.username}" if user.username else (user.full_name or str(user.id))
             allow = InlineKeyboardMarkup([[InlineKeyboardButton(
                 "\u2705 Let them use it", callback_data=f"gu:add:{user.id}")]])
             try:
-                await context.bot.send_message(OWNER_ID, f"\U0001f440 {who} opened your bot. They got the intro note.\n"
+                await context.bot.send_message(OWNER_ID, f"\U0001f440 {who} {'opened' if new else 'messaged'} your bot. They got the intro note.\n"
                                                          "Tap below to let them send reels and get notes "
                                                          f"(in their own chat, {guests.DAILY} a day, nothing "
                                                          "goes into your library).", reply_markup=allow)
