@@ -1220,8 +1220,11 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif update.effective_message:
         reply, new = welcome.first_visit_today(user.id)
         if reply:
+            welcome.short_note_due(user.id)   # the full note counts as this minute's reply
             await update.effective_message.reply_text(welcome.visitor_text(context.bot_data.get("owner_name", "")),
                                                       disable_web_page_preview=True)
+        elif welcome.short_note_due(user.id):
+            await update.effective_message.reply_text(welcome.SHORT_NOTE, disable_web_page_preview=True)
         if new and os.getenv("VISITOR_ALERTS", "1") != "0":
             who = f"@{user.username}" if user.username else (user.full_name or str(user.id))
             try:

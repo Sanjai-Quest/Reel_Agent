@@ -160,6 +160,21 @@ def visitor_text(owner_name: str) -> str:
     )
 
 
+SHORT_NOTE = ("\U0001f512 This is a private bot, so I can't process that for you. It only works for its owner.\n"
+              f"Want your own Reel Agent? The code and setup steps are here: {REPO_URL}")
+_last_short: dict[int, float] = {}
+
+
+def short_note_due(user_id: int, every_s: int = 60) -> bool:
+    """A one-line reply to each later message, at most once a minute per person (so spam gets little back)."""
+    import time
+    now = time.time()
+    if now - _last_short.get(user_id, 0) < every_s:
+        return False
+    _last_short[user_id] = now
+    return True
+
+
 def first_visit_today(user_id: int) -> tuple[bool, bool]:
     """(reply now, never seen before). One note per visitor per day, so spam gets one answer."""
     try:

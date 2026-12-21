@@ -6,7 +6,7 @@ Read this first. It's the state of the project as of 21 Dec 2026, written so you
 
 A personal Telegram bot for saved Instagram reels. The owner shares a reel to the bot, the worker turns it into notes good enough to never rewatch it, plans it into the owner's free time and sends reminders. It also runs an events radar (hackathons and meetups), registration kits for starred events, and study plans built from PDFs, links or GitHub repos that creators DM after "comment PDF" reels.
 
-Single user on purpose: only `OWNER_ID` gets answers. Anyone else gets one intro note a day with the repo link.
+Single user on purpose: only `OWNER_ID` gets answers. Anyone else gets the full intro note once a day, then a one-line "private bot" reply (at most once a minute) to anything else they send. Their messages are never processed or saved.
 
 Repo: github.com/Sanjai-Quest/Reel_Agent (public). Runs 24/7 on an Azure for Students VM.
 
