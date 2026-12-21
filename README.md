@@ -1,127 +1,127 @@
 # Reel Agent
 
-A personal agent for saved Instagram reels. Share a reel to a Telegram bot and it
-turns it into a lesson good enough that you don't need to rewatch it:
+I save a lot of Instagram reels and almost never go back to them. Reel Agent fixes that. You share a reel to a Telegram bot, and a minute later you get notes good enough that you never need to rewatch it. Then it puts the reel into your free time, reminds you, and does the boring parts for you where it can.
 
-- **the idea**, taught step by step (examples rebuilt, not squashed into a line)
-- **facts, every listed item, steps and code** pulled from the audio and the text on screen
-- **why it works** (added context, clearly labelled as not from the reel)
-- **for you**: applied to your own projects and goals (`/me` tells it who you are)
-- **done for you**: a draft, template, checklist or starter code it writes for you
-- **related reels** you saved before, and a **quiz** so it sticks
+It runs 24/7 on a small Azure server (free with Azure for Students) and talks to you through Telegram.
 
-Runs on a laptop. Engines, in order: **Gemini** watches the video itself (picture and
-sound); if it fails, **Groq** works from OCR + Whisper text; offline, a **local model**
-(Qwen3.5 4B via Ollama). `python eval.py --compare` runs all three on the same reels.
+## What it does
+
+Share a reel (Instagram, Share, Telegram, the bot). The bot downloads it, reads the text on screen, transcribes the audio and writes:
+
+- the idea, taught step by step
+- every fact, tool, link, step and piece of code from the reel
+- why it works (extra context, labelled as not from the reel)
+- what it means for you, based on a few lines you tell it with `/me`
+- a draft, template, checklist or starter code it writes for you
+- a short quiz, and links to reels you saved earlier on the same topic
+
+Each reel also gets a kind (17 kinds, such as tool, course, job post, hackathon and career advice), an urgency, and a deadline if the reel mentions one.
+
+It then plans reels into the free time you give it (`/slots weekdays 8:30pm-9:30pm, sat-sun 5pm-7pm`). Deadlines go first, then urgency, then the oldest. You get a plan at 8 am and a reminder when each slot starts, with Done, Later and Skip buttons.
+
+Other things it handles:
+
+- "Comment PDF to get it" reels. It spots the keyword and gives you a button to open the reel and comment. When the creator DMs you the PDF or a link (a PDF, Google Drive, a GitHub repo or a web page), you send it to the bot. It reads it, attaches it to the reel, and can turn lists and roadmaps into a daily study plan. It asks how many a day, in what order and on which days, then sends today's questions with solved, tomorrow and stuck buttons. Stuck gives a hint, never the answer.
+- Company-wise LeetCode repos. A repo like liquidslr/leetcode-company-wise-problems (470 company folders) makes the bot ask which company and which time period, then plans that exact list, most asked first.
+- Hackathons and events. Every morning it checks Devpost, Unstop, Devfolio and Luma for events that fit you (online or near your city, your topics). Send it Luma links of events you went to and it follows those organisers and picks similar events, with a one-line reason for each. On Friday evening it sends what's on near you that weekend.
+- Starred events get a registration kit (bio, why you want to join, idea pitches, team names, tap to copy), a calendar file, and a nudge the evening before and the morning they close if you haven't marked them done.
+- A calendar file for any deadline, a Jupyter notebook from a coding reel, and a domain age and HTTPS check for sites a reel names.
+
+It never submits, registers or pays for you. It drafts, plans and reminds. You press the final button.
 
 ## How it works
 
-```
-Instagram -> Share -> Telegram bot -> download (yt-dlp)
-          -> on-screen text (OCR, a frame every ~2 s) + audio transcript (Whisper)
-          -> notes + kind + urgency (Groq gpt-oss-120b, or local Qwen3.5 4B)
-          -> code checks -> Telegram message with Full notes / Right / Wrong buttons
+```mermaid
+flowchart LR
+    A[Instagram reel] -->|Share| B[Telegram bot]
+    B -->|yt-dlp| C[Video]
+    C --> D[Text on screen<br/>RapidOCR]
+    C --> E[Audio transcript<br/>Whisper on Groq]
+    D --> F[Notes<br/>gpt-oss-120b on Groq<br/>or Gemini]
+    E --> F
+    F --> G[Code checks]
+    G --> H[Result card + Full notes]
+    H --> I[Planner + reminders]
+    J[Devpost, Unstop,<br/>Devfolio, Luma] --> K[Events radar] --> I
+    L[PDF / GitHub link<br/>from a DM] --> M[Study plans] --> I
 ```
 
-Code checks run on every result, whatever the model:
+The model's answer is checked in code before you see it, because a confident wrong deadline is worse than none:
 
 - a deadline is kept only if its exact words appear in the reel
-- links, domains, listed items and code must appear in the reel (no made-up URLs or tools)
-- urgency is computed from the deadline, not guessed
+- links and domains must appear in the reel, and made-up ones are marked [unverified link]
+- listed items and code must match what the reel shows
+- urgency is worked out from the deadline, not guessed
+- links in study plans come from the document itself, never generated
 
-## Use
+The worker keeps reels on their own loop, separate from reminders and the events radar, so a slow website never holds up a reel.
+
+## Engines
+
+Groq (gpt-oss-120b, with Whisper for audio) is the default. Gemini can watch the video directly and is useful for reels with little text, but it's slower (20 to 75 seconds a reel in my tests against 2 to 3 seconds for Groq). On a laptop there's also an offline fallback, Qwen3.5 4B through Ollama. On my test reels Groq got the kind right on 4 of 5 and the local model on 2 of 5, and the local model took about 4 minutes a reel on my laptop.
+
+`python eval.py --compare` runs the engines on the same reels and writes a side-by-side report to `data/eval/`.
+
+## Commands
 
 | In Telegram | What happens |
 |---|---|
-| share or paste a reel link | downloaded and processed, result in seconds (Groq) or about a minute (local) |
-| type any words | search your saved reels; results open in Instagram |
-| `/kinds` `/recent` | browse by kind, or newest first |
-| `/stats` | accuracy from your Right/Wrong ratings, average time |
-| `/slots weekdays 8:30pm-9:30pm, sat-sun 5pm-7pm` | your free time; reels are planned into it (deadlines first, then urgency, then oldest) |
-| `/today` `/week` | the plan; a reminder arrives when each slot starts, plus a morning plan at 8 am |
-| Done / Later / Skip buttons | mark a reel done, push it to your next slot, or drop it from the plan |
-| 📅 / 🧪 / 🛡 under Full notes | calendar file for the deadline and slot, a Jupyter notebook from a coding reel, a domain-age and HTTPS check for sites a reel names |
-| `/events` | events radar: open hackathons from Devpost, Unstop and Devfolio, plus Luma events near you, that fit you (online or your cities, your topics), checked every morning at 9; ⭐ Plan fits one into your slots before it closes, ✖ hides it |
-| `/plans` | every event you starred, when it's planned, and buttons for its page, registration kit and ✅ registered |
-| ⭐ Plan on an event | a lasting "Planned" message with the slot and deadline, 🔗 event page, 📝 registration kit (bio, why-join, idea pitches, team names, skills and a checklist, written from `/me`, tap to copy), 📅 calendar, ✅ registered, ↩️ unplan. Starred events you haven't marked registered get a nudge at 8 pm the evening before they close and at 9 am on the day (meetups: 3 hours before), even outside your slots |
-| "Comment PDF to get it" reels | spotted automatically (caption, screen text or audio): the card says `🔑 Comment "PDF" on the reel to get it` with 💬 Open reel to comment. When the creator DMs you the PDF or link, send it to the bot: it becomes notes attached to that reel, and lists or roadmaps can become a daily study plan (see below) |
-| `/weekend` | everything on Luma within 60 km of you this Saturday and Sunday (meetups, talks, workshops, free or paid), your topics marked 🎯; also sent every Friday at 6 pm |
-| send Luma links of events you went to | saved as events you liked: their organisers are followed (new events from them, near you or online, always come through) and Groq picks new Luma events that are the same kind, with a one-line reason; `/taste` shows them, `/taste unfollow <name>` stops one |
-| `/events check` `/events where online chennai` `/events near chennai` `/events topics ai, web` `/events status` | check now, change the filters, see what each site returned |
-| `/me <a few lines about you>` | studies, projects, goals; used for the "For you" and "Done for you" parts |
+| share or paste a reel link | notes, kind, urgency, a planned slot |
+| paste a PDF, GitHub or other link | notes, attached to the reel that asked for it, and a study plan if it's a list |
+| type any words | search everything you've saved |
+| `/today` `/week` | your plan |
+| `/slots` | your free time |
+| `/study` | study plans, progress and streaks |
+| `/events` `/weekend` | hackathons and events for you, and this weekend near you |
+| `/plans` | events you starred and when they're planned |
+| `/taste` | events you liked and organisers you follow |
+| `/recent` `/kinds` `/find` | browse your library |
+| `/stats` | how often the kind was right, and how fast it is |
+| `/me` | a few lines about you |
+| `/help` | setup checklist and guide |
 
-`python eval.py --compare` runs Gemini, Groq and the local model on the same reels and writes a
-side-by-side report to `data/eval/` (`--no-local` to skip the slow one, `--limit 5` for fewer reels).
-`python eval.py --model gemini` (or `groq:...`, or an Ollama model) checks one engine against your ratings.
+The bot is private. Anyone else who opens it gets one short note explaining what it is, with a link here.
 
-The radar reads the sites' public listing pages, which aren't official APIs and can change. If one
-breaks, `/events status` shows which, and the others keep working. `EVENTS_TIME=0` / `WEEKEND_TIME=0` in `.env` turn them off; `WEEKEND_TIME=sat 08:00` moves the weekend list.
+## Stack
 
-## Setup (Windows)
+Python, python-telegram-bot, yt-dlp, ffmpeg, RapidOCR, faster-whisper, Groq API, Gemini API, Ollama, pypdf, systemd on an Azure Ubuntu VM.
+
+## Run your own
+
+You need a Telegram bot token from @BotFather, a free Groq API key (console.groq.com/keys), and cookies from a spare Instagram account (not your main one) so yt-dlp can download reels.
+
+On Windows:
 
 ```powershell
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-winget install Gyan.FFmpeg; winget install Ollama.Ollama
-ollama pull qwen3.5:4b
+winget install Gyan.FFmpeg
 ```
 
-`.env` (never commit it):
+Create `.env` (never commit it):
 
 ```
 BOT_TOKEN=...          # from @BotFather
-OWNER_ID=...           # the bot tells you on first message
+OWNER_ID=...           # message the bot once and it tells you
+GROQ_API_KEY=...
 COOKIES_FILE=cookies.txt
-GEMINI_API_KEY=...     # optional, main engine (free key at aistudio.google.com/apikey)
-GROQ_API_KEY=...       # optional, backup engine
-GEMINI_MODEL=...       # optional, comma list of Gemini models to try in order
+GEMINI_API_KEY=...     # optional
+PRIMARY=groq           # or gemini
 ```
 
-`cookies.txt` comes from a spare Instagram account:
-`yt-dlp --cookies-from-browser firefox --cookies cookies.txt --skip-download "<reel url>"`
+Get the cookies with `yt-dlp --cookies-from-browser firefox --cookies cookies.txt --skip-download "<any reel url>"` while logged in to the spare account in Firefox. Then run `python run_all.py`. It starts the bot and the worker and restarts them if they crash.
 
-Run in the background: `run_all.py` (started at login by a scheduled task), or
-`start.ps1` to watch the output. `stop.ps1` / `restart.ps1` after code changes.
+### On Azure, 24/7
 
-## PDFs and study plans
-
-When a reel says "comment PDF", comment it yourself (💬 Open reel to comment), then send the bot what the
-creator DMs you: the PDF file, or its link (PDF, Google Drive, a web page).
-
-- It reads the whole thing (including clickable links inside the PDF), says what it is (question list,
-  roadmap, course list, cheatsheet), lists every item exactly as written, and attaches it to that reel's notes.
-  Links the document doesn't contain are never added.
-- Lists and roadmaps can become a daily plan. It asks 2-3 questions with buttons: how many a day,
-  which order (pattern by pattern, easy to hard, mixed like real interviews, as listed) and which days.
-- Every study day, at the start of your free time: today's items with ✅ solved, ⏭ tomorrow, 🤔 stuck
-  (a hint: approach, key idea, a pitfall; never the solution). Progress and streaks are tracked; after a few
-  quiet days it offers to halve the pace or pause.
-- `/study`: all plans with progress, pause or resume, today's set on demand.
-- GitHub repos work too. A repo that's a folder of question CSVs per company (like
-  liquidslr/leetcode-company-wise-problems) asks which company and which time period (last 30 days ... all time),
-  then plans that exact list, most asked first. Other repos are read from their README. Tracking junk
-  (utm_*, fbclid) is stripped from DM links.
-
-## First impressions
-
-- Before anyone presses Start, Telegram shows the bot's description ("What can this bot do?"), set by the bot itself.
-- `/start` or `/help` (you): a setup checklist (free time, about you, events you liked) and a guide with buttons:
-  what happens to a reel, planning, events, finding things, all commands.
-- Anyone else who opens the bot gets one short note (per day) explaining what it is, that it's private,
-  and a link to this repo. You get a one-line heads-up the first time someone new opens it.
-  Set `REPO_URL` in `.env` to change the link.
-
-## Run it 24/7 on Azure (free with Azure for Students)
-
-The server runs the same code with `CLOUD=1`: Groq does all the AI work, no Ollama or local Whisper
-(the free VM has 1 GB of RAM), videos are deleted after processing, and if Groq is down a reel waits
-and is retried. Everything else (planner, reminders, events radar, Luma, buttons) works the same.
-
-1. Create an Ubuntu 24.04 VM (size B2ats v2, 64 GB Premium SSD, SSH key login, only port 22 open).
-2. From this folder on the laptop: `.\deploy\azure\send-to-server.ps1 -Ip <server ip>`
-   It stops the laptop copy, installs everything on the server, copies `.env`, cookies and your data,
-   and starts the `reel-agent` service.
+1. With Azure for Students, create an Ubuntu 24.04 VM, size B2ats v2, 64 GiB Premium SSD, SSH key login, port 22 only. Student accounts can only use a few regions (Cloud Shell: `az policy assignment list --disable-scope-strict-match`), and Groq and Gemini refuse requests from Hong Kong, so avoid East Asia.
+2. From the project folder on Windows: `.\deploy\azure\send-to-server.ps1 -Ip <server ip> -Key <path to .pem>`. It installs everything, copies `.env`, the cookies and your data, sets the clock to India time (change it in setup.sh) and starts the service.
 3. On the server: `reel status`, `reel logs`, `reel update` (pull new code and restart), `reel restart`.
 
-Files: `deploy/azure/setup.sh` (install or update, safe to re-run), `reel-agent.service` (systemd,
-restarts on crash and on reboot), `reel` (shortcuts), `send-to-server.ps1` (laptop → server move).
+On the server the worker runs with `CLOUD=1`: no local models (the VM has 1 GB of RAM), videos are deleted after processing, and a reel waits and retries if Groq is busy.
+
+## Limits
+
+- Instagram can block the spare account if it downloads too much. Use one you don't mind losing.
+- The events radar reads public listing pages, not official APIs, so a site can change and break its part. `/events status` shows which one.
+- Groq's free tier has per-minute limits. The worker waits and retries when it hits them.
+- Scanned PDFs have no text to read, and very long PDFs are read up to about 25 pages.
