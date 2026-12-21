@@ -97,6 +97,10 @@ creator DMs you: the PDF file, or its link (PDF, Google Drive, a web page).
   (a hint: approach, key idea, a pitfall; never the solution). Progress and streaks are tracked; after a few
   quiet days it offers to halve the pace or pause.
 - `/study`: all plans with progress, pause or resume, today's set on demand.
+- GitHub repos work too. A repo that's a folder of question CSVs per company (like
+  liquidslr/leetcode-company-wise-problems) asks which company and which time period (last 30 days ... all time),
+  then plans that exact list, most asked first. Other repos are read from their README. Tracking junk
+  (utm_*, fbclid) is stripped from DM links.
 
 ## First impressions
 

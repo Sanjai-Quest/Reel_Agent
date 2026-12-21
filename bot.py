@@ -144,7 +144,7 @@ def attach(res: dict, rid: str) -> dict | None:
 async def ask_setup(message, res: dict) -> None:
     """Next unanswered question, or the finished plan."""
     answers = res.setdefault("setup", {})
-    for key, question, options in study.setup_questions(res["kind"]):
+    for key, question, options in study.setup_questions(res["kind"], ranked=bool(res.get("collection"))):
         if key not in answers:
             rows = [[{"text": label, "callback_data": f"sq:{res['id']}:{key}:{value}"}] for label, value in options]
             rows.append([{"text": "Not now", "callback_data": f"sq:{res['id']}:skip:0"}])
@@ -183,19 +183,60 @@ async def take_resource(update: Update, context: ContextTypes.DEFAULT_TYPE, orig
         return
     res = study.save_resource(analysis, origin, len(text))
     await msg.edit_text(study.resource_text(res)[:4000], disable_web_page_preview=True)
+    await finish_resource(update.message, res)
+
+
+async def finish_resource(message, res: dict) -> None:
+    """Attach to the reel that asked for it, then offer a plan."""
     reels = waiting_reels()
     if len(reels) == 1:
         attach(res, reels[0]["id"])
-        await update.message.reply_text(f"\U0001f517 Attached to the reel: {reels[0].get('topic', '')}. "
-                                        "It's in that reel's \U0001f4d6 Full notes now.")
+        await message.reply_text(f"\U0001f517 Attached to the reel: {reels[0].get('topic', '')}. "
+                                 "It's in that reel's \U0001f4d6 Full notes now.")
     elif len(reels) > 1:
         rows = [[{"text": r.get("topic", r["id"])[:50], "callback_data": f"att:{res['id']}:{r['id']}"}]
                 for r in reels[:5]]
         rows.append([{"text": "None, keep it on its own", "callback_data": f"att:{res['id']}:none"}])
-        await update.message.reply_text("Which reel is this from?", reply_markup=kb(rows))
+        await message.reply_text("Which reel is this from?", reply_markup=kb(rows))
         return   # setup questions follow the answer
     if res["kind"] in study.PLANNABLE and res["items"]:
-        await ask_setup(update.message, res)
+        await ask_setup(message, res)
+
+
+POPULAR = ["Google", "Amazon", "Microsoft", "Meta", "Apple", "Zoho", "tcs", "Infosys", "Flipkart", "Adobe",
+           "Uber", "Goldman Sachs", "Accenture", "Cognizant", "Walmart Labs", "Oracle"]
+
+
+async def take_github(update: Update, context: ContextTypes.DEFAULT_TYPE, link: str) -> None:
+    """A GitHub repo: a folder-per-company (or per-topic) collection asks which one you want; anything else is read
+    from its README like a page."""
+    msg = await update.message.reply_text("\U0001f4c2 Looking inside the repo...")
+    try:
+        info = await asyncio.to_thread(study.github_collection, link)
+    except Exception as exc:
+        await msg.edit_text(f"\U0001f4c2 Couldn't open the repo: {str(exc)[:200]}")
+        return
+    if info["mode"] == "text":
+        await msg.delete()
+        await take_resource(update, context, link, lambda: (info["text"], info["links"], "repo"))
+        return
+    res = study.collection_resource(info, link)
+    names = list(res["collection"]["folders"])
+    lower = {n.lower(): i for i, n in enumerate(names)}
+    picks = [lower[p.lower()] for p in POPULAR if p.lower() in lower][:8]
+    rows = [[{"text": names[i], "callback_data": f"gh:{res['id']}:f:{i}"}] for i in picks]
+    rows.append([{"text": "\u270d\ufe0f Type a company", "callback_data": f"gh:{res['id']}:type"}])
+    await msg.edit_text(f"\U0001f4c2 {info['owner']}/{info['repo']}: {len(names)} folders of interview questions "
+                        f"(one per company), with how often each question is asked.\n\n"
+                        "Which company are you preparing for?", reply_markup=kb(rows))
+
+
+async def ask_period(message, res: dict, folder: str) -> None:
+    names = list(res["collection"]["folders"])
+    files = res["collection"]["folders"][folder]
+    fi = names.index(folder)
+    rows = [[{"text": study.period_label(f), "callback_data": f"gh:{res['id']}:p:{fi}:{k}"}] for k, f in enumerate(files)]
+    await message.reply_text(f"{folder}: which time period?", reply_markup=kb(rows))
 
 
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -273,15 +314,33 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return  # ignore everyone else
 
     text = update.message.text or update.message.caption or ""
+    waiting = context.user_data.get("gh_await")
+    if waiting and text.strip() and not LINK.search(text):
+        res = study.load_resource(waiting)
+        found = study.match_folders(res, text) if res else []
+        if not found:
+            await update.message.reply_text(f"No company called \"{text.strip()}\" in that list. Try another spelling.")
+            return
+        context.user_data.pop("gh_await", None)
+        if len(found) == 1:
+            await ask_period(update.message, res, found[0])
+        else:
+            names = list(res["collection"]["folders"])
+            rows = [[{"text": n, "callback_data": f"gh:{res['id']}:f:{names.index(n)}"}] for n in found]
+            await update.message.reply_text("Which one?", reply_markup=kb(rows))
+        return
     slugs = events.luma_slugs(text)
     if slugs:
         await like_events(update, slugs)
         return
     urls = [m.group(0) for m in IG_URL.finditer(text)]
     other = [u for u in LINK.findall(text) if "instagram.com" not in u]
-    if not urls and other:   # a link the creator DMed you (PDF, Drive, Notion, a page)
-        link = other[0].rstrip(").,")
-        await take_resource(update, context, link, lambda: study.read_link(link))
+    if not urls and other:   # a link the creator DMed you (PDF, Drive, GitHub, a page)
+        link = study.clean_url(other[0].rstrip(").,"))
+        if study.github_repo(link):
+            await take_github(update, context, link)
+        else:
+            await take_resource(update, context, link, lambda: study.read_link(link))
         return
     if not urls:
         if text.strip():
@@ -601,6 +660,36 @@ def planned_card(r: dict) -> str:
 async def on_study_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     kind, a, b, *rest = query.data.split(":") + ["", ""]
+    if kind == "gh":
+        res = study.load_resource(a)
+        if not res or not res.get("collection"):
+            await query.answer("That one's gone. Send the link again.")
+            return
+        names = list(res["collection"]["folders"])
+        if b == "type":
+            context.user_data["gh_await"] = a
+            await query.answer()
+            await query.message.reply_text("Type the company name, e.g. Zoho or Goldman Sachs.")
+            return
+        if b == "f":
+            await query.answer()
+            await ask_period(query.message, res, names[int(rest[0])])
+            return
+        if b == "p":
+            folder = names[int(rest[0])]
+            file = res["collection"]["folders"][folder][int(rest[1])]
+            await query.answer("Fetching the list...")
+            try:
+                res = await asyncio.to_thread(study.pick_folder, res, folder, file)
+            except Exception as exc:
+                await query.message.reply_text(f"Couldn't fetch it: {str(exc)[:150]}")
+                return
+            await query.edit_message_text(study.resource_text(res)[:4000], disable_web_page_preview=True)
+            if not res["items"]:
+                await query.message.reply_text("That file has no questions in it. Try another period.")
+                return
+            await finish_resource(query.message, res)
+        return
     if kind == "att":
         res = study.load_resource(a)
         if not res:
@@ -627,7 +716,7 @@ async def on_study_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         res.setdefault("setup", {})[b] = rest[0]
         study.save(res, study.RESOURCES)
         await query.answer()
-        label = next((lbl for key, _, opts in study.setup_questions(res["kind"]) if key == b
+        label = next((lbl for key, _, opts in study.setup_questions(res["kind"], bool(res.get("collection"))) if key == b
                       for lbl, val in opts if val == rest[0]), rest[0])
         await query.edit_message_text(f"{query.message.text}  \u2192 {label}")
         await ask_setup(query.message, res)
@@ -704,7 +793,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if query.data.startswith("pg:"):
         await on_page(update, context)
         return
-    if query.data.startswith(("att:", "sq:", "st:", "sd:")):
+    if query.data.startswith(("att:", "sq:", "st:", "sd:", "gh:")):
         await on_study_button(update, context)
         return
     if query.data.startswith("help:"):

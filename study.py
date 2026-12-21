@@ -224,13 +224,14 @@ def resource_text(res: dict) -> str:
 
 # ---------- plans ----------
 
-def setup_questions(kind: str) -> list[tuple[str, str, list[tuple[str, str]]]]:
+def setup_questions(kind: str, ranked: bool = False) -> list[tuple[str, str, list[tuple[str, str]]]]:
     """(key, question, [(label, value)]) asked one at a time with buttons."""
     days = ("days", "Which days?", [("Every day", "all"), ("Weekdays", "weekdays"), ("Only my free slots", "slots")])
     if kind == "question_list":
+        first = (("Most asked first", "listed"),) if ranked else (("As listed", "listed"),)
         return [("per_day", "How many questions a day?", [("1", "1"), ("2", "2"), ("3", "3"), ("5", "5")]),
-                ("order", "In which order?", [("Pattern by pattern", "pattern"), ("Easy \u2192 Hard", "difficulty"),
-                                              ("Mixed, like real interviews", "mixed"), ("As listed", "listed")]),
+                ("order", "In which order?", [first[0], ("Topic by topic", "pattern"), ("Easy \u2192 Hard", "difficulty"),
+                                              ("Mixed, like real interviews", "mixed")]),
                 days]
     return [("per_day", "How fast?", [("1 a day", "1"), ("2 a day", "2"), ("1 every 2 days", "0.5"),
                                        ("1 a week", "0.15")]),
@@ -379,3 +380,117 @@ def hint(plan: dict, item: dict) -> str:
     item["hint"] = text
     save(plan, PLANS)
     return text
+
+
+# ---------- GitHub repos (e.g. company-wise LeetCode lists) ----------
+
+GH_REPO = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)")
+
+
+def clean_url(url: str) -> str:
+    """Drop tracking junk (utm_*, fbclid...) from links that came through Instagram DMs."""
+    base, _, query = url.partition("?")
+    keep = [q for q in query.split("&") if q and not re.match(r"(utm_\w+|fbclid|igsh|si)=", q)]
+    return base + ("?" + "&".join(keep) if keep else "")
+
+
+def github_repo(url: str) -> tuple[str, str] | None:
+    m = GH_REPO.search(url)
+    if not m or m.group(1) in ("orgs", "topics", "sponsors"):
+        return None
+    return m.group(1), m.group(2).removesuffix(".git")
+
+
+def _gh(path: str) -> dict | list:
+    r = requests.get(f"https://api.github.com/{path}", headers={"Accept": "application/vnd.github+json", **UA},
+                     timeout=30)
+    if r.status_code == 403 and "rate limit" in r.text.lower():
+        raise RuntimeError("GitHub's hourly limit for this server is used up; try again in an hour")
+    r.raise_for_status()
+    return r.json()
+
+
+def raw_file(owner: str, repo: str, branch: str, path: str) -> str:
+    r = requests.get(f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{requests.utils.quote(path)}",
+                     headers=UA, timeout=30)
+    r.raise_for_status()
+    return r.content.decode("utf-8", "replace")
+
+
+QUESTION_HEADER = re.compile(r"(title|question|problem|name)", re.I)
+
+
+def github_collection(url: str) -> dict:
+    """{'mode': 'collection', owner, repo, branch, folders: {name: [csv files]}} when the repo is many folders of
+    question CSVs (one per company/topic); otherwise {'mode': 'text', text, links} from its README."""
+    owner, repo = github_repo(url)
+    info = _gh(f"repos/{owner}/{repo}")
+    branch = info.get("default_branch", "main")
+    tree = _gh(f"repos/{owner}/{repo}/git/trees/{branch}?recursive=1").get("tree", [])
+    csvs = [t["path"] for t in tree if t["type"] == "blob" and t["path"].lower().endswith(".csv") and "/" in t["path"]]
+    folders: dict[str, list[str]] = {}
+    for path in csvs:
+        top, _, rest = path.partition("/")
+        folders.setdefault(top, []).append(rest)
+    if len(folders) >= 5:
+        sample_folder = next(iter(folders))
+        header = raw_file(owner, repo, branch, f"{sample_folder}/{sorted(folders[sample_folder])[0]}").split("\n", 1)[0]
+        if QUESTION_HEADER.search(header):
+            return {"mode": "collection", "owner": owner, "repo": repo, "branch": branch,
+                    "description": info.get("description") or "",
+                    "folders": {k: sorted(v) for k, v in sorted(folders.items(), key=lambda kv: kv[0].lower())}}
+    readme = next((t["path"] for t in tree if t["path"].lower() in ("readme.md", "readme.rst", "readme.txt")), None)
+    text = raw_file(owner, repo, branch, readme) if readme else (info.get("description") or "")
+    links = list(dict.fromkeys(re.findall(r"https?://[^\s)\]>\"']+", text)))
+    return {"mode": "text", "text": f"{info.get('full_name')}: {info.get('description') or ''}\n\n{text}",
+            "links": links}
+
+
+def csv_items(text: str) -> list[dict]:
+    """Rows of a question CSV -> plan items (most-asked order kept as listed)."""
+    import csv
+    rows = list(csv.DictReader(io.StringIO(text)))
+    items = []
+    for row in rows:
+        low = {k.lower().strip(): (v or "").strip() for k, v in row.items() if k}
+        name = low.get("title") or low.get("question") or low.get("problem") or low.get("name")
+        if not name:
+            continue
+        diff = low.get("difficulty", "").lower()
+        topics = low.get("topics") or low.get("tags") or ""
+        link = low.get("link") or low.get("url") or ""
+        items.append({"name": name, "group": topics.split(",")[0].strip() if topics else "",
+                      "difficulty": diff if diff in ("easy", "medium", "hard") else "",
+                      "link": link if link.startswith("http") else "", "frequency": low.get("frequency", "")})
+    return items
+
+
+def period_label(file: str) -> str:
+    name = re.sub(r"^\d+\.\s*", "", file.rsplit("/", 1)[-1]).removesuffix(".csv").removesuffix(".CSV")
+    return name.replace("_", " ").strip() or file
+
+
+def collection_resource(info: dict, origin: str) -> dict:
+    res = {"id": "res_" + hashlib.sha1(origin.encode()).hexdigest()[:10], "origin": origin,
+           "added": datetime.now().isoformat(timespec="minutes"), "reel_id": None, "kind": "question_list",
+           "title": f"{info['repo'].replace('-', ' ')}", "summary": info.get("description", ""),
+           "key_points": [], "items": [], "collection": {k: info[k] for k in ("owner", "repo", "branch", "folders")}}
+    save(res, RESOURCES)
+    return res
+
+
+def pick_folder(res: dict, folder: str, file: str) -> dict:
+    c = res["collection"]
+    items = csv_items(raw_file(c["owner"], c["repo"], c["branch"], f"{folder}/{file}"))
+    res.update({"items": items, "picked": {"folder": folder, "file": file},
+                "title": f"{folder} \u00b7 {period_label(file)} ({len(items)} questions)",
+                "summary": f"LeetCode questions asked at {folder} ({period_label(file).lower()}), most asked first."})
+    save(res, RESOURCES)
+    return res
+
+
+def match_folders(res: dict, typed: str) -> list[str]:
+    typed = typed.strip().lower()
+    names = list(res["collection"]["folders"])
+    exact = [n for n in names if n.lower() == typed]
+    return exact or [n for n in names if typed in n.lower()][:8]
