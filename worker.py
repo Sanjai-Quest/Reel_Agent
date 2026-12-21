@@ -31,6 +31,7 @@ import numpy as np
 import actions
 import events
 import planner
+import study
 import requests
 from dotenv import load_dotenv
 
@@ -684,8 +685,7 @@ def notify(record: dict, message_id: int | None = None) -> bool:
     if any(record.get(k) for k in ("lesson", "key_points", "items", "steps", "code", "for_you")):
         rows.append([{"text": "\U0001f4d6 Full notes", "callback_data": f"notes:{record['id']}"}])
     if record.get("comment_ask") and str(record.get("url", "")).startswith("http"):
-        rows.append([{"text": "\U0001f4ac Open reel", "url": record["url"]},
-                     {"text": "\U0001f50e Find it elsewhere", "callback_data": f"find:{record['id']}"}])
+        rows.append([{"text": "\U0001f4ac Open reel to comment", "url": record["url"]}])
     if record.get("kind") not in planner.NOT_PLANNED_KINDS:
         rows.append([
             {"text": "\u2705 Done", "callback_data": f"done:{record['id']}"},
@@ -795,8 +795,9 @@ def finish(record: dict, entry: dict, caption: str, uploader: str, seconds: floa
     if ask:
         record["comment_ask"] = ask
         if (record.get("action") or "").lower().startswith(("none", "no action", "watch")) or not record.get("action"):
-            record["action"] = (f'DM "{ask["keyword"]}" to the creator' if ask["mode"] == "dm"
-                                else f'Comment "{ask["keyword"]}" on the reel')
+            record["action"] = (f'DM "{ask["keyword"]}" to the creator, then send me what they DM you'
+                                if ask["mode"] == "dm"
+                                else f'Comment "{ask["keyword"]}" on the reel, then send me what they DM you')
     path = RESULTS / f"{rid}.json"
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -1001,12 +1002,46 @@ def main() -> None:
         time.sleep(5)   # reels never wait behind reminders or the events radar
 
 
+def check_study() -> None:
+    """Each study plan's daily set, sent at the start of your free time on its days."""
+    now = datetime.now()
+    today = now.date().isoformat()
+    for plan in study.all_plans():
+        if today in plan.get("sent", {}) or not study.study_day(plan, now.date()):
+            continue
+        if now.strftime("%H:%M") < study.send_time(now.date()):
+            continue
+        done, total = study.progress(plan)
+        if done == total:
+            if not plan.get("finished_note"):
+                tg("sendMessage", {"text": f"\U0001f3c1 You finished {plan['title']}: {total}/{total}. "
+                                           "That's the whole list. Delete or keep it in /study."})
+                plan["finished_note"] = True
+                study.save(plan, study.PLANS)
+            continue
+        items = study.today_items(plan)
+        plan.setdefault("sent", {})[today] = [i["n"] for i in items]
+        if not items:   # slow pace: not a study day for this plan
+            study.save(plan, study.PLANS)
+            continue
+        plan["quiet_days"] = plan.get("quiet_days", 0) + 1   # any tap resets this to 0
+        text, rows = study.day_message(plan, items)
+        if plan["quiet_days"] > 3:
+            text += "\n\nNo taps for a few days. Want to slow it down?"
+            rows.append([{"text": "\U0001f40c Half the pace", "callback_data": f"sd:slow:{plan['id']}"},
+                         {"text": "\u23f8 Pause", "callback_data": f"sd:pause:{plan['id']}"},
+                         {"text": "\U0001f4aa Keep going", "callback_data": f"sd:keep:{plan['id']}"}])
+        if tg("sendMessage", {"text": text, "reply_markup": {"inline_keyboard": rows},
+                              "disable_web_page_preview": True}):
+            study.save(plan, study.PLANS)
+
+
 def housekeeping() -> None:
     """Reminders, events radar, deadline nudges and resending missed cards, on their own thread,
     so a slow website or Telegram hiccup can never hold up a reel. Slow steps are logged."""
     import traceback
     tasks = [("resend", resend_unnotified), ("reminders", send_reminders), ("events", check_events),
-             ("weekend", check_weekend), ("last call", check_last_call)]
+             ("weekend", check_weekend), ("last call", check_last_call), ("study", check_study)]
     while True:
         for name, task in tasks:
             started = time.time()

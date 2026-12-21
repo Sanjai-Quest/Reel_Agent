@@ -15,7 +15,7 @@ import json
 import os
 import http.cookiejar
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -24,6 +24,7 @@ import io
 import actions
 import events
 import planner
+import study
 import welcome
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
@@ -104,6 +105,136 @@ def download(url: str) -> dict:
     }
 
 
+LINK = re.compile(r"https?://[^\s<>\"]+")
+
+
+def kb(rows: list[list[dict]]) -> InlineKeyboardMarkup:
+    """Button rows written as dicts (shared with the worker) -> Telegram markup."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton(b["text"], url=b["url"]) if "url" in b
+                                  else InlineKeyboardButton(b["text"], callback_data=b["callback_data"])
+                                  for b in row] for row in rows])
+
+
+def waiting_reels(days: int = 21) -> list[dict]:
+    """Reels that asked you to comment for something and haven't got it attached yet, newest first."""
+    cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+    out = []
+    for path in RESULTS.glob("*.json"):
+        try:
+            r = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        if r.get("comment_ask") and not r.get("resource_id") and (r.get("processed_at") or "") >= cutoff:
+            out.append(r)
+    return sorted(out, key=lambda r: r.get("processed_at", ""), reverse=True)
+
+
+def attach(res: dict, rid: str) -> dict | None:
+    record = load_result(rid)
+    if not record:
+        return None
+    record["resource_id"] = res["id"]
+    (RESULTS / f"{rid}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    res["reel_id"] = rid
+    study.save(res, study.RESOURCES)
+    planner.set_task(rid, "done")   # the "comment and get it" task is finished
+    return record
+
+
+async def ask_setup(message, res: dict) -> None:
+    """Next unanswered question, or the finished plan."""
+    answers = res.setdefault("setup", {})
+    for key, question, options in study.setup_questions(res["kind"]):
+        if key not in answers:
+            rows = [[{"text": label, "callback_data": f"sq:{res['id']}:{key}:{value}"}] for label, value in options]
+            rows.append([{"text": "Not now", "callback_data": f"sq:{res['id']}:skip:0"}])
+            intro = "How do you want to use it? " if not answers else ""
+            await message.reply_text(f"{intro}{question}", reply_markup=kb(rows))
+            return
+    plan = study.make_plan(res, answers)
+    done, total = study.progress(plan)
+    days = {"all": "every day", "weekdays": "on weekdays", "slots": "on your free-slot days"}[plan["days"]]
+    pace = (f"{int(plan['per_day'])} a day" if plan["per_day"] >= 1
+            else "1 every 2 days" if plan["per_day"] == 0.5 else "1 a week")
+    await message.reply_text(
+        f"\U0001f4da Plan ready: {plan['title']}\n{total} items, {pace}, {days}, "
+        f"sent at the start of your free time.\nTick them off with \u2705, or \U0001f914 for a hint. "
+        "All plans: /study\n\nHere's today's:")
+    items = study.today_items(plan)
+    if items:
+        text, rows = study.day_message(plan, items)
+        plan["sent"][date.today().isoformat()] = [i["n"] for i in items]
+        study.save(plan, study.PLANS)
+        await message.reply_text(text, reply_markup=kb(rows), disable_web_page_preview=True)
+
+
+async def take_resource(update: Update, context: ContextTypes.DEFAULT_TYPE, origin: str, reader) -> None:
+    """A PDF or link from the creator's DM: read it, attach it to the reel, offer a plan."""
+    msg = await update.message.reply_text("\U0001f4c4 Reading it... (a long list can take a minute)")
+    try:
+        text, links, _ = await asyncio.to_thread(reader)
+        if len(text.strip()) < 80 and not links:
+            await msg.edit_text("\U0001f4c4 I couldn't find text in it. It may be a scanned image or a page that "
+                                "needs a login. If you can, send the PDF file itself.")
+            return
+        analysis = await asyncio.to_thread(study.analyze, text, links, origin)
+    except Exception as exc:
+        await msg.edit_text(f"\U0001f4c4 Couldn't read it: {str(exc)[:200]}")
+        return
+    res = study.save_resource(analysis, origin, len(text))
+    await msg.edit_text(study.resource_text(res)[:4000], disable_web_page_preview=True)
+    reels = waiting_reels()
+    if len(reels) == 1:
+        attach(res, reels[0]["id"])
+        await update.message.reply_text(f"\U0001f517 Attached to the reel: {reels[0].get('topic', '')}. "
+                                        "It's in that reel's \U0001f4d6 Full notes now.")
+    elif len(reels) > 1:
+        rows = [[{"text": r.get("topic", r["id"])[:50], "callback_data": f"att:{res['id']}:{r['id']}"}]
+                for r in reels[:5]]
+        rows.append([{"text": "None, keep it on its own", "callback_data": f"att:{res['id']}:none"}])
+        await update.message.reply_text("Which reel is this from?", reply_markup=kb(rows))
+        return   # setup questions follow the answer
+    if res["kind"] in study.PLANNABLE and res["items"]:
+        await ask_setup(update.message, res)
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    doc = update.message.document
+    if not (doc.mime_type == "application/pdf" or (doc.file_name or "").lower().endswith(".pdf")):
+        await update.message.reply_text("Send me a PDF, or paste the link they DMed you.")
+        return
+    if (doc.file_size or 0) > 20 * 1024 * 1024:
+        await update.message.reply_text("That PDF is over 20 MB, which is Telegram's limit for bots. "
+                                        "Paste its link instead.")
+        return
+    data = bytes(await (await context.bot.get_file(doc.file_id)).download_as_bytearray())
+    await take_resource(update, context, doc.file_name or "PDF", lambda: (*study.read_pdf(data), "pdf"))
+
+
+async def on_study(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    plans = study.all_plans()
+    if not plans:
+        await update.message.reply_text("No study plans yet. When a reel says \"comment PDF\", comment it, then "
+                                        "send me the PDF or link they DM you. Lists and roadmaps become a daily plan.")
+        return
+    lines, rows = ["\U0001f4da Your study plans"], []
+    for k, p in enumerate(plans, 1):
+        done, total = study.progress(p)
+        nxt = next((i["name"] for i in p["items"] if i["status"] == "todo"), None)
+        state = "\u23f8 paused" if p["paused"] else ("\U0001f3c1 finished" if done == total else
+                                                     f"\U0001f525 {study.streak(p)}-day streak")
+        lines.append(f"\n{k}. {p['title']}\n   {done}/{total} done \u00b7 {state}" + (f"\n   Next: {nxt}" if nxt else ""))
+        rows.append([{"text": f"\u25b6\ufe0f Today {k}", "callback_data": f"sd:today:{p['id']}"},
+                     {"text": (f"\u25b6\ufe0f Resume {k}" if p["paused"] else f"\u23f8 Pause {k}"),
+                      "callback_data": f"sd:{'resume' if p['paused'] else 'pause'}:{p['id']}"},
+                     {"text": f"\U0001f5d1 {k}", "callback_data": f"sd:del:{p['id']}"}])
+    await update.message.reply_text("\n".join(lines)[:4000], reply_markup=kb(rows))
+
+
 REEL_ID = re.compile(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)")
 
 
@@ -147,6 +278,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await like_events(update, slugs)
         return
     urls = [m.group(0) for m in IG_URL.finditer(text)]
+    other = [u for u in LINK.findall(text) if "instagram.com" not in u]
+    if not urls and other:   # a link the creator DMed you (PDF, Drive, Notion, a page)
+        link = other[0].rstrip(").,")
+        await take_resource(update, context, link, lambda: study.read_link(link))
+        return
     if not urls:
         if text.strip():
             await show_search(update, context, text.strip())   # plain words = search your saved reels
@@ -357,10 +493,12 @@ def notes_text(r: dict) -> str:
     if r.get("tldr"):
         out.append(f"\U0001f4a1 {r['tldr']}")
     ask = r.get("comment_ask") or (None if radar else actions.comment_ask(r))
-    if ask:
+    if ask and r.get("resource_id"):
+        out.append("\u2705 You got what they sent: it's at the end of these notes")
+    elif ask:
         out.append(actions.comment_line(ask))
-        for f in r.get("found_elsewhere") or []:
-            out.append(f"   \U0001f50e {f['what']} ({f['match']}): {f['url']}")
+        if not r.get("resource_id"):
+            out.append("   When the PDF or link arrives in your DMs, send it here and I'll turn it into notes.")
     if r.get("lesson"):
         out += ["", "THE IDEA (from the reel)"] + [f"{i}. {p}" for i, p in enumerate(r["lesson"], 1)]
     elif r.get("summary"):
@@ -382,6 +520,11 @@ def notes_text(r: dict) -> str:
         out.append(f"Deadline: {r['deadline']} (\"{r.get('deadline_source', '')}\")")
     if r.get("links_mentioned") and not radar:
         out.append("Named in the reel: " + ", ".join(r["links_mentioned"]))
+    res = study.load_resource(r["resource_id"]) if r.get("resource_id") else None
+    if res:
+        out += ["", "FROM WHAT THEY SENT YOU", study.resource_text(res)]
+        if (study.PLANS / f"plan_{res['id'][4:]}.json").exists():
+            out.append("Study plan running: /study")
     out.append(f"\U0001f517 {r.get('url', '')}")
     text = "\n".join(out)
     return text if len(text) <= 4000 else text[:3990] + "\n..."
@@ -408,8 +551,7 @@ def notes_buttons(r: dict) -> InlineKeyboardMarkup | None:
         rows.append(acts)
     ask = r.get("comment_ask") or (None if r.get("source") == "events_radar" else actions.comment_ask(r))
     if ask and str(r.get("url", "")).startswith("http"):
-        rows.append([InlineKeyboardButton("\U0001f4ac Open reel", url=r["url"]),
-                     InlineKeyboardButton("\U0001f50e Find it elsewhere", callback_data=f"find:{r['id']}")])
+        rows.append([InlineKeyboardButton("\U0001f4ac Open reel to comment", url=r["url"])])
     if r.get("source") == "events_radar" and r.get("radar") == "interested":
         rows.append([InlineKeyboardButton("\U0001f4dd Registration kit", callback_data=f"kit:{r['id']}")])
     for other in related(r):
@@ -456,6 +598,104 @@ def planned_card(r: dict) -> str:
             "and again before it closes if it's still open. All starred events: /plans")
 
 
+async def on_study_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    kind, a, b, *rest = query.data.split(":") + ["", ""]
+    if kind == "att":
+        res = study.load_resource(a)
+        if not res:
+            await query.answer("That one's gone.")
+            return
+        await query.answer()
+        if b != "none":
+            record = attach(res, b)
+            await query.edit_message_text(f"\U0001f517 Attached to: {(record or {}).get('topic', b)}")
+        else:
+            await query.edit_message_text("Kept on its own. Find it with search or /study.")
+        if res["kind"] in study.PLANNABLE and res["items"]:
+            await ask_setup(query.message, res)
+        return
+    if kind == "sq":
+        res = study.load_resource(a)
+        if not res:
+            await query.answer("That one's gone.")
+            return
+        if b == "skip":
+            await query.answer()
+            await query.edit_message_text("OK, no plan for now. The notes are saved; ask again any time with /study.")
+            return
+        res.setdefault("setup", {})[b] = rest[0]
+        study.save(res, study.RESOURCES)
+        await query.answer()
+        label = next((lbl for key, _, opts in study.setup_questions(res["kind"]) if key == b
+                      for lbl, val in opts if val == rest[0]), rest[0])
+        await query.edit_message_text(f"{query.message.text}  \u2192 {label}")
+        await ask_setup(query.message, res)
+        return
+    if kind == "st":
+        plan = study.load_plan(a)
+        item = next((i for i in (plan or {}).get("items", []) if str(i["n"]) == b), None)
+        if not item:
+            await query.answer("That plan's gone.")
+            return
+        action = rest[0]
+        if action == "hint":
+            await query.answer("Thinking of a hint...")
+            try:
+                text = await asyncio.to_thread(study.hint, plan, item)
+            except Exception as exc:
+                text = f"Couldn't get a hint: {str(exc)[:150]}"
+            await query.message.reply_text(text)
+            return
+        if action == "done":
+            study.mark(plan, item["n"], "done")
+            done, total = study.progress(plan)
+            await query.answer(f"\u2705 Nice. {done}/{total}" + (" \U0001f3c1 All done!" if done == total else ""))
+        else:
+            plan["quiet_days"] = 0
+            study.save(plan, study.PLANS)
+            await query.answer("\u23ed It'll be first in line tomorrow.")
+        # remove that item's buttons so the message shows what's left
+        keep = [row for row in query.message.reply_markup.inline_keyboard
+                if not any(btn.callback_data and btn.callback_data.startswith(f"st:{a}:{b}:") for btn in row)]
+        try:
+            await query.edit_message_reply_markup(InlineKeyboardMarkup(keep) if keep else None)
+        except Exception:
+            pass
+        return
+    if kind == "sd":
+        plan = study.load_plan(b)
+        if not plan:
+            await query.answer("That plan's gone.")
+            return
+        if a in ("pause", "resume"):
+            plan["paused"] = a == "pause"
+            plan["quiet_days"] = 0
+            study.save(plan, study.PLANS)
+            await query.answer("\u23f8 Paused." if plan["paused"] else "\u25b6\ufe0f Back on.")
+        elif a == "del":
+            (study.PLANS / f"{plan['id']}.json").unlink(missing_ok=True)
+            await query.answer("\U0001f5d1 Plan deleted (the notes stay).")
+        elif a == "slow":
+            plan["per_day"] = max(0.5, plan["per_day"] / 2)
+            plan["quiet_days"] = 0
+            study.save(plan, study.PLANS)
+            await query.answer("Halved the pace.")
+        elif a == "keep":
+            plan["quiet_days"] = 0
+            study.save(plan, study.PLANS)
+            await query.answer("Keeping the pace.")
+        elif a == "today":
+            await query.answer()
+            items = study.today_items(plan) or [i for i in plan["items"] if i["status"] == "todo"][:1]
+            if not items:
+                await query.message.reply_text("\U0001f3c1 Nothing left in this plan.")
+                return
+            text, rows = study.day_message(plan, items)
+            await query.message.reply_text(text, reply_markup=kb(rows), disable_web_page_preview=True)
+        return
+
+
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if update.effective_user.id != OWNER_ID:
@@ -463,6 +703,9 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if query.data.startswith("pg:"):
         await on_page(update, context)
+        return
+    if query.data.startswith(("att:", "sq:", "st:", "sd:")):
+        await on_study_button(update, context)
         return
     if query.data.startswith("help:"):
         key = query.data[5:]
@@ -569,37 +812,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             (RESULTS / f"{rid}.json").unlink(missing_ok=True)   # the worker only picks up reels without notes
             log({"url": record["url"], "status": "downloaded", **result})
         await query.message.reply_text("\U0001f504 Queued again. New notes in a minute; your plan status is kept.")
-        return
-    if action == "find":
-        ask = record.get("comment_ask") or actions.comment_ask(record)
-        if not ask:
-            await query.answer("This reel doesn't ask for a comment keyword.")
-            return
-        await query.answer("Searching the web, up to a minute...")
-        try:
-            found = await asyncio.to_thread(actions.find_elsewhere, record, ask)
-        except Exception as exc:
-            await query.message.reply_text(f"\U0001f50e Couldn't search: {str(exc)[:200]}\n\n"
-                                           f"{actions.comment_line(ask)}",
-                                           reply_markup=InlineKeyboardMarkup(
-                                               [[InlineKeyboardButton("\U0001f4ac Open reel", url=record["url"])]]))
-            return
-        record["comment_ask"], record["found_elsewhere"] = ask, found
-        (RESULTS / f"{rid}.json").write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        if not found:
-            text = (f"\U0001f50e Nothing public found for \"{record.get('topic', '')}\". "
-                    "This one seems to be DM-only.\n\n" + actions.comment_line(ask) +
-                    "\nIt takes 10 seconds: tap below, comment the word, check your Instagram DMs.")
-        else:
-            lines = [f"\U0001f50e Found without commenting ({len(found)}), every link checked to open:"]
-            for i, f in enumerate(found, 1):
-                lines.append(f"\n{i}. {f['what']}\n   {f['match']}: {f['url']}")
-            lines.append("\n\"same\" = matches the reel's description; \"probably same\" / \"related\" = "
-                         "worth a look, may differ. If none is it: " + actions.comment_line(ask)[2:])
-            text = "\n".join(lines)
-        await query.message.reply_text(text[:4000], disable_web_page_preview=True,
-                                       reply_markup=InlineKeyboardMarkup(
-                                           [[InlineKeyboardButton("\U0001f4ac Open reel", url=record["url"])]]))
         return
     if action == "kit":
         await query.answer("Writing your kit, about 10 seconds...")
@@ -978,6 +1190,7 @@ async def set_menu(app: Application) -> None:
     await app.bot.set_my_commands([
         BotCommand("help", "How this bot works, and setup"),
         BotCommand("plans", "Starred events and when they're planned"),
+        BotCommand("study", "Your study plans and progress"),
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
@@ -997,6 +1210,8 @@ def main() -> None:
     app.add_handler(TypeHandler(Update, gate), group=-1)
     app.add_handler(CommandHandler(["start", "help"], on_start))
     app.add_handler(CommandHandler("plans", on_plans))
+    app.add_handler(CommandHandler("study", on_study))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(CommandHandler("stats", on_stats))
     app.add_handler(CommandHandler("find", on_find))
     app.add_handler(CommandHandler("recent", on_recent))

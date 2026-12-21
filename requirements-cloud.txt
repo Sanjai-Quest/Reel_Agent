@@ -5,3 +5,4 @@ requests
 numpy
 rapidocr_onnxruntime
 psutil
+pypdf

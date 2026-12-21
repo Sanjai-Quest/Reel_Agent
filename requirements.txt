@@ -6,3 +6,4 @@ numpy
 faster-whisper
 rapidocr_onnxruntime
 psutil
+pypdf

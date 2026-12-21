@@ -44,7 +44,7 @@ Code checks run on every result, whatever the model:
 | `/events` | events radar: open hackathons from Devpost, Unstop and Devfolio, plus Luma events near you, that fit you (online or your cities, your topics), checked every morning at 9; ⭐ Plan fits one into your slots before it closes, ✖ hides it |
 | `/plans` | every event you starred, when it's planned, and buttons for its page, registration kit and ✅ registered |
 | ⭐ Plan on an event | a lasting "Planned" message with the slot and deadline, 🔗 event page, 📝 registration kit (bio, why-join, idea pitches, team names, skills and a checklist, written from `/me`, tap to copy), 📅 calendar, ✅ registered, ↩️ unplan. Starred events you haven't marked registered get a nudge at 8 pm the evening before they close and at 9 am on the day (meetups: 3 hours before), even outside your slots |
-| "Comment PDF to get it" reels | spotted automatically (caption, screen text or audio): the card says `🔑 Comment "PDF" on the reel to get it`, with 💬 Open reel (comment it yourself: the creator's bot DMs whoever comments, so the agent can't do this for you) and 🔎 Find it elsewhere (Groq browser search on GPT-OSS looks on the web for the same resource on the creator's site, link-in-bio, GitHub or Drive; every link is opened before it's shown; `GROQ_SEARCH_MODEL` to change the model) |
+| "Comment PDF to get it" reels | spotted automatically (caption, screen text or audio): the card says `🔑 Comment "PDF" on the reel to get it` with 💬 Open reel to comment. When the creator DMs you the PDF or link, send it to the bot: it becomes notes attached to that reel, and lists or roadmaps can become a daily study plan (see below) |
 | `/weekend` | everything on Luma within 60 km of you this Saturday and Sunday (meetups, talks, workshops, free or paid), your topics marked 🎯; also sent every Friday at 6 pm |
 | send Luma links of events you went to | saved as events you liked: their organisers are followed (new events from them, near you or online, always come through) and Groq picks new Luma events that are the same kind, with a one-line reason; `/taste` shows them, `/taste unfollow <name>` stops one |
 | `/events check` `/events where online chennai` `/events near chennai` `/events topics ai, web` `/events status` | check now, change the filters, see what each site returned |
@@ -82,6 +82,21 @@ GEMINI_MODEL=...       # optional, comma list of Gemini models to try in order
 
 Run in the background: `run_all.py` (started at login by a scheduled task), or
 `start.ps1` to watch the output. `stop.ps1` / `restart.ps1` after code changes.
+
+## PDFs and study plans
+
+When a reel says "comment PDF", comment it yourself (💬 Open reel to comment), then send the bot what the
+creator DMs you: the PDF file, or its link (PDF, Google Drive, a web page).
+
+- It reads the whole thing (including clickable links inside the PDF), says what it is (question list,
+  roadmap, course list, cheatsheet), lists every item exactly as written, and attaches it to that reel's notes.
+  Links the document doesn't contain are never added.
+- Lists and roadmaps can become a daily plan. It asks 2-3 questions with buttons: how many a day,
+  which order (pattern by pattern, easy to hard, mixed like real interviews, as listed) and which days.
+- Every study day, at the start of your free time: today's items with ✅ solved, ⏭ tomorrow, 🤔 stuck
+  (a hint: approach, key idea, a pitfall; never the solution). Progress and streaks are tracked; after a few
+  quiet days it offers to halve the pace or pause.
+- `/study`: all plans with progress, pause or resume, today's set on demand.
 
 ## First impressions
 
