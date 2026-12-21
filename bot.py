@@ -23,6 +23,7 @@ import io
 
 import actions
 import events
+import guests
 import planner
 import study
 import welcome
@@ -557,6 +558,8 @@ def notes_text(r: dict) -> str:
     ask = r.get("comment_ask") or (None if radar else actions.comment_ask(r))
     if ask and r.get("resource_id"):
         out.append("\u2705 You got what they sent: it's at the end of these notes")
+    elif ask and r.get("guest"):
+        out.append(actions.comment_line(ask).split(", then")[0])
     elif ask:
         out.append(actions.comment_line(ask))
         if not r.get("resource_id"):
@@ -799,6 +802,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if query.data.startswith(("att:", "sq:", "st:", "sd:", "gh:")):
         await on_study_button(update, context)
+        return
+    if query.data.startswith("gu:"):
+        _, action, uid = query.data.split(":", 2)
+        if action == "add":
+            try:
+                chat = await context.bot.get_chat(int(uid))
+                name = f"@{chat.username}" if chat.username else (chat.first_name or uid)
+            except Exception:
+                name = uid
+            guests.add(int(uid), name)
+            await query.answer("Added as a guest.")
+            await query.edit_message_reply_markup(None)
+            await query.message.reply_text(f"\u2705 {name} can now send reels. "
+                                           "Remove guests any time with /guests.")
+            try:
+                await context.bot.send_message(int(uid), "\u2705 You've been let in!\n\n" + guests.HELP)
+            except Exception:
+                pass
+        else:
+            guests.remove(int(uid))
+            await query.answer("Removed.")
+            await query.edit_message_text("Guest removed. They're back to the intro note only.")
         return
     if query.data.startswith("help:"):
         key = query.data[5:]
@@ -1215,6 +1240,9 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not OWNER_ID or user is None or user.id == OWNER_ID:
         return  # owner (or first-time setup): carry on to the normal handlers
+    if guests.is_guest(user.id):
+        await guest_update(update, context)
+        raise ApplicationHandlerStop
     if update.callback_query:
         await update.callback_query.answer("This is a private bot.", show_alert=False)
     elif update.effective_message:
@@ -1227,8 +1255,13 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.effective_message.reply_text(welcome.SHORT_NOTE, disable_web_page_preview=True)
         if new and os.getenv("VISITOR_ALERTS", "1") != "0":
             who = f"@{user.username}" if user.username else (user.full_name or str(user.id))
+            allow = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "\u2705 Let them use it", callback_data=f"gu:add:{user.id}")]])
             try:
-                await context.bot.send_message(OWNER_ID, f"\U0001f440 {who} opened your bot. They got the intro note.")
+                await context.bot.send_message(OWNER_ID, f"\U0001f440 {who} opened your bot. They got the intro note.\n"
+                                                         "Tap below to let them send reels and get notes "
+                                                         f"(in their own chat, {guests.DAILY} a day, nothing "
+                                                         "goes into your library).", reply_markup=allow)
             except Exception:
                 pass
     raise ApplicationHandlerStop
@@ -1263,6 +1296,67 @@ async def on_plans(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                     reply_markup=InlineKeyboardMarkup(rows) if rows else None)
 
 
+async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Everything a guest can do: share reels, read their notes, see help."""
+    user = update.effective_user
+    if update.callback_query:
+        query = update.callback_query
+        if query.data.startswith("gn:"):
+            record = guests.load_result(user.id, query.data[3:])
+            await query.answer()
+            if record:
+                await query.message.reply_text(notes_text(record), disable_web_page_preview=True)
+            return
+        await query.answer("Guests can share reels and read notes; the rest is for the owner.")
+        return
+    message = update.effective_message
+    if not message:
+        return
+    text = message.text or message.caption or ""
+    urls = [m.group(0) for m in IG_URL.finditer(text)]
+    if not urls:
+        await message.reply_text(guests.HELP)
+        return
+    for url in urls[:3]:
+        if guests.used_today(user.id) >= guests.DAILY:
+            await message.reply_text(f"That's {guests.DAILY} reels today, the daily limit for guests. "
+                                     "Send more tomorrow.")
+            return
+        await message.reply_text("Got it. Downloading...")
+        async with download_lock:
+            try:
+                url = await asyncio.to_thread(resolve, url)
+                m = REEL_ID.search(url)
+                done = guests.load_result(user.id, m.group(1)) if m else None
+                if done:
+                    await message.reply_text(f"\U0001f501 You sent this one before: {done.get('topic', '')}",
+                                             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                                                 "\U0001f4d6 Full notes", callback_data=f"gn:{done['id']}")]]))
+                    continue
+                result = await asyncio.to_thread(download, url)
+                log({"url": url, "status": "downloaded", "chat_id": user.id, "guest": user.id, **result})
+                guests.count_one(user.id)
+                await message.reply_text("Queued. Your notes will appear here in a minute or two.")
+            except Exception as exc:
+                await message.reply_text(f"Couldn't download that one: {str(exc)[:150]}")
+
+
+async def on_guests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    current = guests.load()
+    if not current:
+        await update.message.reply_text("No guests yet. When someone opens the bot, you get a message with a "
+                                        "\u2705 Let them use it button.")
+        return
+    lines, rows = [f"Guests ({guests.DAILY} reels a day each):"], []
+    for uid, g in current.items():
+        used = g.get("count", {}).get(date.today().isoformat(), 0)
+        lines.append(f"\u2022 {g['name']}: {used} today")
+        rows.append([InlineKeyboardButton(f"\U0001f6ab Remove {g['name'][:30]}", callback_data=f"gu:del:{uid}")])
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+
+
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not OWNER_ID:
         await update.message.reply_text(f"Your Telegram id is {update.effective_user.id}. "
@@ -1287,6 +1381,7 @@ async def set_menu(app: Application) -> None:
         BotCommand("help", "How this bot works, and setup"),
         BotCommand("plans", "Starred events and when they're planned"),
         BotCommand("study", "Your study plans and progress"),
+        BotCommand("guests", "People you let use the bot"),
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),
@@ -1307,6 +1402,7 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "help"], on_start))
     app.add_handler(CommandHandler("plans", on_plans))
     app.add_handler(CommandHandler("study", on_study))
+    app.add_handler(CommandHandler("guests", on_guests))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(CommandHandler("stats", on_stats))
     app.add_handler(CommandHandler("find", on_find))

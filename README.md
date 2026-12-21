@@ -80,7 +80,7 @@ Groq (gpt-oss-120b, with Whisper for audio) is the default. Gemini can watch the
 | `/me` | a few lines about you |
 | `/help` | setup checklist and guide |
 
-The bot is private. Anyone else who opens it gets one short note explaining what it is, with a link here.
+The bot belongs to one owner. Anyone else who opens it gets a short note explaining what it is, with a link here, and the owner gets a button to let them in as a guest. Guests can share reels and get notes in their own chat (10 a day by default). Their reels never go into the owner's library or plan, and their notes aren't written from the owner's profile. `/guests` lists and removes them.
 
 ## Stack
 

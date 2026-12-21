@@ -154,13 +154,13 @@ def visitor_text(owner_name: str) -> str:
         "What it does: you share an Instagram reel, and it reads the screen, listens to the audio and writes "
         "notes good enough that you never need to rewatch it. Then it plans each reel into your free time, "
         "sends reminders, and finds hackathons and tech events near you.\n\n"
-        f"It only works for {who}, because it holds {who}'s notes and schedule, so it won't answer "
-        "commands here.\n\n"
+        f"It's {who}'s personal agent, so it won't answer here unless {who} lets you in as a guest "
+        "(then you can send reels and get notes in this chat).\n\n"
         f"Want to see how it's built, or run your own? The code is here:\n{REPO_URL}"
     )
 
 
-SHORT_NOTE = ("\U0001f512 This is a private bot, so I can't process that for you. It only works for its owner.\n"
+SHORT_NOTE = ("\U0001f512 This is a private bot, so I can't process that yet. The owner can let you in as a guest.\n"
               f"Want your own Reel Agent? The code and setup steps are here: {REPO_URL}")
 _last_short: dict[int, float] = {}
 

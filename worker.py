@@ -30,6 +30,7 @@ from pathlib import Path
 import numpy as np
 import actions
 import events
+import guests
 import planner
 import study
 import requests
@@ -312,7 +313,16 @@ def transcribe(video: Path, out_dir: Path) -> tuple[str, str]:
     return transcribe_local(wav), "local"
 
 
+_ctx = threading.local()   # .chat (Telegram chat to answer) and .guest (guest user id) for the reel in hand
+
+
+def current_chat() -> int:
+    return getattr(_ctx, "chat", OWNER_ID)
+
+
 def about_me() -> str:
+    if getattr(_ctx, "guest", None):
+        return guests.GUEST_ME   # guests never get notes written from the owner's profile
     try:
         text = ME_FILE.read_text(encoding="utf-8").strip()
     except OSError:
@@ -579,7 +589,7 @@ def tg(method: str, payload: dict) -> dict | None:
     """Call the Telegram Bot API; returns the result or None when offline/failed."""
     try:
         r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
-                          json={"chat_id": OWNER_ID, **payload}, timeout=20)
+                          json={"chat_id": current_chat(), **payload}, timeout=20)
         return r.json().get("result") if r.ok else None
     except requests.RequestException:
         return None
@@ -604,7 +614,8 @@ class Progress:
         self.bar = ""
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        sent = tg("sendMessage", {"text": self.render()})
+        self.chat = current_chat()
+        sent = tg("sendMessage", {"chat_id": self.chat, "text": self.render()})
         self.message_id = sent["message_id"] if sent else None
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -638,11 +649,11 @@ class Progress:
         if self.message_id is not None:
             with self._lock:
                 text = self.render()
-            tg("editMessageText", {"message_id": self.message_id, "text": text})
+            tg("editMessageText", {"chat_id": self.chat, "message_id": self.message_id, "text": text})
 
     def _loop(self) -> None:
         while not self._stop.wait(self.TICK_S):
-            tg("sendChatAction", {"action": "typing"})
+            tg("sendChatAction", {"chat_id": self.chat, "action": "typing"})
             self._push()
 
     def stop(self) -> int | None:
@@ -712,6 +723,28 @@ def notify(record: dict, message_id: int | None = None) -> bool:
     return tg("sendMessage", payload) is not None
 
 
+def finish_guest(record: dict, entry: dict, msg: int | None) -> None:
+    """A guest's reel: saved in their own folder, card in their chat, no plan, no owner buttons."""
+    record["guest"] = entry["guest"]
+    record.pop("planned_for", None)
+    path = guests.result_path(entry["guest"], entry["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [[{"text": "\U0001f4d6 Full notes", "callback_data": f"gn:{entry['id']}"}]]
+    if record.get("comment_ask") and str(record.get("url", "")).startswith("http"):
+        rows.append([{"text": "\U0001f4ac Open reel to comment", "url": record["url"]}])
+    text = result_text(record)
+    if record.get("comment_ask"):   # guests can't send resources back, so don't ask them to
+        text = text.replace(", then paste or send me what they DM you (PDF, GitHub or any link)", "")
+        text = text.replace(", then paste or send me what they reply (PDF, GitHub or any link)", "")
+    payload = {"text": text, "reply_markup": {"inline_keyboard": rows}}
+    sent = (msg is not None and tg("editMessageText", {"message_id": msg, **payload})) or tg("sendMessage", payload)
+    record["notified"] = bool(sent)
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not KEEP_VIDEOS:
+        Path(entry["file"]).unlink(missing_ok=True)
+    print(f"[done] {entry['id']} (guest {entry['guest']})  {record['kind']}  {record['processing_s']} s")
+
+
 def pending() -> list[dict]:
     if not INBOX.exists():
         return []
@@ -722,9 +755,11 @@ def pending() -> list[dict]:
         except json.JSONDecodeError:
             continue  # line still being written by the bot
         rid = entry.get("id")
-        if entry.get("status") == "downloaded" and rid and rid not in seen:
-            seen.add(rid)
-            if not (RESULTS / f"{rid}.json").exists():
+        key = (entry.get("guest"), rid)
+        if entry.get("status") == "downloaded" and rid and key not in seen:
+            seen.add(key)
+            done = (guests.result_path(entry["guest"], rid) if entry.get("guest") else RESULTS / f"{rid}.json")
+            if not done.exists():
                 items.append(entry)
     return items
 
@@ -807,6 +842,9 @@ def finish(record: dict, entry: dict, caption: str, uploader: str, seconds: floa
             record["action"] = (f'DM "{ask["keyword"]}" to the creator, then send me what they DM you'
                                 if ask["mode"] == "dm"
                                 else f'Comment "{ask["keyword"]}" on the reel, then send me what they DM you')
+    if entry.get("guest"):
+        finish_guest(record, entry, msg)
+        return
     path = RESULTS / f"{rid}.json"
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -999,7 +1037,9 @@ def main() -> None:
         waiting_before = ids
         for entry in queue:
             rid = entry["id"]
-            print(f"[start] {rid}")
+            _ctx.chat = entry.get("chat_id") or OWNER_ID
+            _ctx.guest = entry.get("guest")
+            print(f"[start] {rid}" + (f" (guest {_ctx.guest})" if _ctx.guest else ""))
             try:
                 process(entry)
             except Exception as exc:
@@ -1008,6 +1048,8 @@ def main() -> None:
                 if _failures[rid] == MAX_TRIES:
                     tg("sendMessage", {"text": f"\u26a0\ufe0f Couldn't process {rid} after {MAX_TRIES} tries: "
                                                f"{str(exc)[:200]}\nIt will be retried after a restart."})
+            finally:
+                _ctx.chat, _ctx.guest = OWNER_ID, None
         time.sleep(5)   # reels never wait behind reminders or the events radar
 
 
