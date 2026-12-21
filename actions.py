@@ -321,16 +321,19 @@ def find_elsewhere(record: dict, ask: dict) -> list[dict]:
     prompt = FIND_PROMPT.format(uploader=record.get("uploader") or "?", caption=(record.get("caption") or "")[:600],
                                 topic=record.get("topic", ""), summary=record.get("summary", ""),
                                 keyword=ask["keyword"])
-    body = {"model": os.getenv("GROQ_SEARCH_MODEL", "groq/compound-mini"),
+    # Groq's built-in browser search on GPT-OSS (Compound was shut down in Sept 2026).
+    # No structured output with this tool, so the answer is plain lines that get parsed below.
+    body = {"model": os.getenv("GROQ_SEARCH_MODEL", "openai/gpt-oss-120b"),
             "messages": [{"role": "user", "content": prompt}], "temperature": 0,
-            "compound_custom": {"tools": {"enabled_tools": ["web_search", "visit_website"]}}}
+            "reasoning_effort": "low", "tool_choice": "required", "tools": [{"type": "browser_search"}]}
     r = requests.post(f"{GROQ_URL}/chat/completions", headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
                       json=body, timeout=120)
     if r.status_code == 429:
-        raise RuntimeError("Groq's web-search limit is used up for now. Try later, or use the comment route.")
+        raise RuntimeError("Groq's search limit is used up for now. Try later, or use the comment route.")
     if not r.ok:
         raise RuntimeError(f"Groq {r.status_code}: {r.text[:150]}")
     answer = r.json()["choices"][0]["message"].get("content") or ""
+    answer = re.sub(r"\u3010[^\u3011]*\u3011", "", answer)   # drop citation markers like 【2†L6-L10】
     found = []
     for line in answer.splitlines():
         m = re.search(r"(https?://[^\s|)>\]]+)\s*\|\s*([^|]+?)\s*\|\s*(same|probably same|related)", line, re.I)
