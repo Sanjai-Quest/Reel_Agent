@@ -47,7 +47,7 @@ Code changes: commit and push to `main`, then on the server run `reel update` (p
 
 Server: Ubuntu 24.04, Standard_B2ats_v2 (2 vCPU, 1 GiB RAM, 2 GiB swap), 64 GiB disk, India South Central, clock set to Asia/Kolkata. `ssh -i ~/.ssh/reel-agent_key.pem azureuser@<ip>`, app in `~/reel-agent`, service `reel-agent`. `CLOUD=1` there: no local models, videos deleted after processing.
 
-`.env` keys: BOT_TOKEN, OWNER_ID, GROQ_API_KEY, COOKIES_FILE, optional GEMINI_API_KEY, PRIMARY (groq or gemini; the server currently runs gemini first), GEMINI_MODEL, DIGEST_TIME, EVENTS_TIME, WEEKEND_TIME, CPU_SHARE (laptop), REPO_URL.
+`.env` keys: BOT_TOKEN, OWNER_ID, GROQ_API_KEY, COOKIES_FILE, optional GEMINI_API_KEY, PRIMARY (groq or gemini; the server currently runs gemini first), GEMINI_MODEL, GEMINI_BUDGET_S (total seconds Gemini gets before Groq takes over, default 100), DIGEST_TIME, EVENTS_TIME, WEEKEND_TIME, CPU_SHARE (laptop), REPO_URL.
 
 Debugging on the server: `reel status`, `reel logs`, `tail -n 30 ~/reel-agent/data/logs/worker.log`, and `py-spy dump --pid $(pgrep -f worker.py)` to see where the worker is.
 

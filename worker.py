@@ -54,6 +54,7 @@ GEMINI_MODELS = [m.strip() for m in os.getenv(
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_MAX_MB = 15          # inline video limit we allow; bigger reels are shrunk first
 GEMINI_TIMEOUT_S = 90       # free tier can be slow; past this, hand the reel to Groq
+GEMINI_BUDGET_S = int(os.getenv("GEMINI_BUDGET_S", "100"))   # all Gemini tries together; then Groq takes over
 # which engine goes first when both keys are set: "groq" (fast, default) or "gemini" (watches the video)
 PRIMARY = os.getenv("PRIMARY", "groq").strip().lower()
 _gemini_blocked = ""        # set when Google refuses the key itself; Gemini is skipped until restart
@@ -474,8 +475,11 @@ def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str
     parts = [{"inline_data": {"mime_type": "video/mp4", "data": base64.b64encode(video_bytes).decode()}},
              {"text": prompt}]
     errors = []
+    deadline = time.time() + GEMINI_BUDGET_S
     for model in models or GEMINI_MODELS:
         for use_schema, fast in ((True, True), (True, False), (False, False)):
+            if time.time() >= deadline:
+                raise RuntimeError(f"Gemini used its {GEMINI_BUDGET_S} s; handing over. Tried: {'; '.join(errors)[:200]}")
             # fast = low video resolution + little thinking (much quicker); dropped if the model refuses them
             config = {"temperature": 0, "responseMimeType": "application/json"}
             if use_schema:
@@ -485,13 +489,18 @@ def ask_gemini(video_bytes: bytes, caption: str, uploader: str, models: list[str
                 config["thinkingConfig"] = {"thinkingLevel": "low"}
             body = {"contents": [{"parts": parts}], "generationConfig": config}
             for attempt in range(2):
+                left = deadline - time.time()
+                if left < 5:
+                    raise RuntimeError(f"Gemini used its {GEMINI_BUDGET_S} s; handing over")
                 try:
                     r = requests.post(GEMINI_URL.format(model=model), headers={"x-goog-api-key": GEMINI_API_KEY},
-                                      json=body, timeout=GEMINI_TIMEOUT_S)
+                                      json=body, timeout=min(GEMINI_TIMEOUT_S, left))
                 except requests.Timeout:
-                    raise RuntimeError(f"Gemini {model} took over {GEMINI_TIMEOUT_S} s")
+                    raise RuntimeError(f"Gemini {model} took over {min(GEMINI_TIMEOUT_S, int(left))} s")
                 if r.status_code != 429 or "limit: 0" in r.text:
                     break  # "limit: 0" = this model has no free quota on your key: don't wait, try the next
+                if deadline - time.time() < 25:
+                    break  # no time left to wait out a rate limit
                 print(f"  gemini {model} rate limit, waiting 20 s")
                 time.sleep(20)
             if r.status_code in (401, 403):
