@@ -297,6 +297,9 @@ def already_text(r: dict) -> str:
              f"{r.get('topic', '')} | {str(r.get('kind', '')).replace('_', ' ')}"]
     if r.get("tldr"):
         lines.append(f"\U0001f4a1 {r['tldr']}")
+    if r.get("comment_ask") and not r.get("resource_id"):
+        lines.append("\n\U0001f4e5 Still waiting for what they DM you. Paste that link (or send the PDF) here as its "
+                     "own message, not the reel.")
     return "\n".join(lines)
 
 
@@ -557,7 +560,8 @@ def notes_text(r: dict) -> str:
     elif ask:
         out.append(actions.comment_line(ask))
         if not r.get("resource_id"):
-            out.append("   When the PDF or link arrives in your DMs, send it here and I'll turn it into notes.")
+            out.append("   When it arrives in your DMs (a PDF, GitHub repo or any link), paste it here as its own "
+                       "message and I'll turn it into notes and a plan.")
     if r.get("lesson"):
         out += ["", "THE IDEA (from the reel)"] + [f"{i}. {p}" for i, p in enumerate(r["lesson"], 1)]
     elif r.get("summary"):

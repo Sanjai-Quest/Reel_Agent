@@ -296,5 +296,7 @@ def comment_ask(record: dict) -> dict | None:
 
 def comment_line(ask: dict) -> str:
     if ask["mode"] == "dm":
-        return f"\U0001f511 DM \"{ask['keyword']}\" to the creator to get it, then send it here"
-    return f"\U0001f511 Comment \"{ask['keyword']}\" on the reel to get it, then send me the PDF they DM you"
+        return (f"\U0001f511 DM \"{ask['keyword']}\" to the creator to get it, then paste or send me what they "
+                "reply (PDF, GitHub or any link)")
+    return (f"\U0001f511 Comment \"{ask['keyword']}\" on the reel to get it, then paste or send me what they DM "
+            "you (PDF, GitHub or any link)")
