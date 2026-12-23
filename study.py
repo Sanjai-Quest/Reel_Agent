@@ -483,7 +483,7 @@ def pick_folder(res: dict, folder: str, file: str) -> dict:
     c = res["collection"]
     items = csv_items(raw_file(c["owner"], c["repo"], c["branch"], f"{folder}/{file}"))
     res.update({"items": items, "picked": {"folder": folder, "file": file},
-                "title": f"{folder} \u00b7 {period_label(file)} ({len(items)} questions)",
+                "title": f"{folder} \u00b7 {period_label(file)} ({len(items)} question{'' if len(items) == 1 else 's'})",
                 "summary": f"LeetCode questions asked at {folder} ({period_label(file).lower()}), most asked first."})
     save(res, RESOURCES)
     return res
