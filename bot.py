@@ -1434,6 +1434,15 @@ async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = message.text or message.caption or ""
     urls = [m.group(0) for m in IG_URL.finditer(text)]
     if not urls:
+        command = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+        if command in ("/help", "/start"):   # asked for directly: always answer (flood control above still applies)
+            welcome.short_note_due(user.id, every_s=600)
+            await message.reply_text(guests.open_help() if open_guest else guests.HELP, disable_web_page_preview=True)
+            return
+        if command:
+            await message.reply_text("That command is only for the owner. Send me an Instagram reel link, "
+                                     "or /help to see how it works.")
+            return
         # help again at most every 10 minutes, so chatting at the bot gets little back
         if welcome.short_note_due(user.id, every_s=600):
             await message.reply_text(guests.open_help() if open_guest else guests.HELP, disable_web_page_preview=True)
