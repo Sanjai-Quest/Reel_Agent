@@ -82,8 +82,8 @@ Groq (gpt-oss-120b, with Whisper for audio) is the default. Gemini can watch the
 
 The bot belongs to one owner, but anyone can try it. In open mode (the default), whoever opens the bot becomes a guest and can share reels and get notes in their own chat. Trying it is kept small, because the spare Instagram account, Groq's free tier and the 1 GiB server are shared:
 
-- 1 reel a day per person, 3 in total, up to 90 seconds and 40 MB (checked before downloading)
-- 2 download tries a day per person, failed ones included, and 8 downloads a day for all guests together; after that it says "busy today"
+- 3 reels a day per person, up to 90 seconds and 40 MB each (checked before downloading)
+- 4 download tries a day per person, failed ones included, and 8 downloads a day for all guests together; after that it says "busy today"
 - one guest reel at a time, and the owner's reels always go first
 - more than 5 messages a minute are ignored, and more than 20 in 10 minutes mutes that chat for a day
 

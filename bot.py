@@ -1339,8 +1339,8 @@ async def join_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         block_btn = InlineKeyboardMarkup([[InlineKeyboardButton("\U0001f6ab Block", callback_data=f"gu:blk:{user.id}")]])
         try:
             await context.bot.send_message(
-                OWNER_ID, f"\U0001f44b {who} started trying your bot (open mode: {guests.OPEN_DAILY} reel a day, "
-                          f"{guests.OPEN_TOTAL} in total, nothing goes into your library). /guests to see everyone.",
+                OWNER_ID, f"\U0001f44b {who} started trying your bot (open mode: {guests.limit_text()}, "
+                          f"nothing goes into your library). /guests to see everyone.",
                 reply_markup=block_btn)
         except Exception:
             pass
@@ -1480,8 +1480,8 @@ async def on_guests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if args and args[0] in guests.MODES:
         guests.set_mode(args[0])
         await update.message.reply_text(
-            f"\U0001f513 Open mode on. Anyone who opens the bot can try it: {guests.OPEN_DAILY} reel a day, "
-            f"{guests.OPEN_TOTAL} in total, up to {guests.OPEN_MAX_S} s, at most {guests.OPEN_DAY_CAP} downloads a day "
+            f"\U0001f513 Open mode on. Anyone who opens the bot can try it: {guests.limit_text()}, "
+            f"up to {guests.OPEN_MAX_S} s, at most {guests.OPEN_DAY_CAP} downloads a day "
             "for everyone together. Your reels always go first." if args[0] == "open" else
             "\U0001f512 Approval mode on. New visitors get the intro note and you get a button to let them in. "
             "People who already joined stay guests; remove them below if you want.")
@@ -1499,7 +1499,7 @@ async def on_guests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     open_ones = sorted(((k, g) for k, g in current.items() if g.get("via") == "open"),
                        key=lambda kg: kg[1].get("added", ""), reverse=True)
     mode = guests.mode()
-    lines = [f"Mode: {mode}. " + (f"Anyone can try it ({guests.OPEN_DAILY} a day, {guests.OPEN_TOTAL} in total)."
+    lines = [f"Mode: {mode}. " + (f"Anyone can try it ({guests.limit_text()})."
                                   if mode == "open" else "People need you to let them in."),
              f"Open-mode downloads today: {guests.open_tries_today()}/{guests.OPEN_DAY_CAP}.",
              "Switch: /guests open or /guests approval. Block by id: /guests block <id>.", ""]
@@ -1512,7 +1512,7 @@ async def on_guests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if open_ones:
         lines.append(f"\nTrying it in open mode: {len(open_ones)}" + (" (newest 15)" if len(open_ones) > 15 else ""))
         for uid, g in open_ones[:15]:
-            lines.append(f"\u2022 {g['name']} ({uid}): {g.get('total', 0)}/{guests.OPEN_TOTAL} reels")
+            lines.append(f"\u2022 {g['name']} ({uid}): {g.get('total', 0)}{'/' + str(guests.OPEN_TOTAL) if guests.OPEN_TOTAL else ''} reels")
             rows.append([InlineKeyboardButton(f"\U0001f6ab Block {g['name'][:30]}", callback_data=f"gu:blk:{uid}")])
     if not owner_let_in and not open_ones:
         lines.append("No guests yet.")

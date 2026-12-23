@@ -9,8 +9,8 @@ Two kinds of guest:
 - Let in by the owner (the "Let them use it" button): GUEST_DAILY reels a day (default 10).
 - Open mode (GUEST_MODE=open, or /guests open): anyone who opens the bot becomes a guest on their own, with
   much tighter limits, because the spare Instagram account, Groq's free tier and the 1 GiB VM are shared:
-    OPEN_DAILY reels a day each (default 1) and OPEN_TOTAL ever (default 3),
-    OPEN_TRIES download attempts a day each, failed ones included (default 2),
+    OPEN_DAILY reels a day each (default 3), and OPEN_TOTAL ever if set (default 0, no lifetime limit),
+    OPEN_TRIES download attempts a day each, failed ones included (default 4),
     OPEN_DAY_CAP downloads a day across all open guests (default 8), then "busy today",
     reels up to OPEN_MAX_S seconds and OPEN_MAX_MB megabytes (defaults 90 and 40), checked before download.
   Anyone who floods the bot is ignored, then muted for a day. The owner can block anyone with /guests.
@@ -39,9 +39,9 @@ def _int(name: str, default: int) -> int:
 
 
 DAILY = _int("GUEST_DAILY", 10)          # guests the owner let in
-OPEN_DAILY = _int("OPEN_DAILY", 1)        # open-mode guests: reels a day each
-OPEN_TOTAL = _int("OPEN_TOTAL", 3)        # ... and in total, ever
-OPEN_TRIES = _int("OPEN_TRIES", 2)        # ... download attempts a day each, failed ones included
+OPEN_DAILY = _int("OPEN_DAILY", 3)        # open-mode guests: reels a day each
+OPEN_TOTAL = _int("OPEN_TOTAL", 0)        # ... and in total, ever (0 = no lifetime limit)
+OPEN_TRIES = _int("OPEN_TRIES", 4)        # ... download attempts a day each, failed ones included
 OPEN_DAY_CAP = _int("OPEN_DAY_CAP", 8)    # downloads a day across all open-mode guests
 OPEN_MAX_S = _int("OPEN_MAX_S", 90)       # longest reel an open-mode guest can send, in seconds
 OPEN_MAX_MB = _int("OPEN_MAX_MB", 40)     # biggest file, in MB
@@ -166,7 +166,7 @@ def open_tries_today() -> int:
 
 def open_refusal(user_id: int) -> str | None:
     """Why an open-mode guest can't send a reel right now, or None if they can. Checked before any download."""
-    if total(user_id) >= OPEN_TOTAL:
+    if OPEN_TOTAL and total(user_id) >= OPEN_TOTAL:
         return "total"
     if used_today(user_id) >= OPEN_DAILY:
         return "daily"
@@ -333,14 +333,20 @@ HELP = ("\U0001f44b You're a guest on Reel Agent.\n\n"
         f"You can send up to {DAILY} reels a day. Planning, reminders and study plans are only for the owner.")
 
 
+def limit_text() -> str:
+    """The open-mode limit in words, e.g. "3 reels a day" or "1 reel a day, 3 in total"."""
+    text = f"{OPEN_DAILY} reel{'' if OPEN_DAILY == 1 else 's'} a day"
+    return text + (f", {OPEN_TOTAL} in total" if OPEN_TOTAL else "")
+
+
 def open_help() -> str:
     return ("\U0001f44b Hi! This is Reel Agent, a personal AI agent. You can try it here.\n\n"
-            "Share one Instagram reel (Share \u2192 Telegram \u2192 this bot, or paste the link). "
+            "Share an Instagram reel (Share \u2192 Telegram \u2192 this bot, or paste the link). "
             "A minute or two later you get notes good enough that you won't need to rewatch it: the idea, the "
             "tools and links it mentions, the steps and any code. Tap \U0001f4d6 Full notes for everything. "
             "If it has a deadline or event date, \U0001f4c5 Add to calendar puts it in your phone's calendar.\n\n"
             "It runs on one small server with free API limits, so trying it is kept small:\n"
-            f"\u2022 {OPEN_DAILY} reel a day, {OPEN_TOTAL} in total\n"
+            f"\u2022 {limit_text()}\n"
             f"\u2022 reels up to {OPEN_MAX_S} seconds\n"
             "\u2022 the owner's own reels go first, so yours may wait a little\n\n"
             "Planning, reminders, events and study plans are only for the owner.")
@@ -351,7 +357,8 @@ def refusal_text(reason: str, repo_url: str) -> str:
     if reason == "total":
         return f"That's your {OPEN_TOTAL} reels to try it. Thanks for trying Reel Agent!" + own
     if reason == "daily":
-        return f"That's today's reel. You can send another one tomorrow ({OPEN_TOTAL} in total)."
+        return (f"That's today's {OPEN_DAILY} reels. You can send more tomorrow." if OPEN_DAILY != 1
+                else "That's today's reel. You can send another one tomorrow.")
     if reason == "tries":
         return "That's enough tries for today. Send another reel tomorrow."
     if reason == "busy":
