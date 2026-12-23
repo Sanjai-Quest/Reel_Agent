@@ -28,6 +28,7 @@ DATA = Path("data")
 GUESTS_FILE = DATA / "guests.json"
 SETTINGS_FILE = DATA / "guest_settings.json"
 GUEST_DIR = DATA / "guests"
+GUEST_LABELS = DATA / "guest_labels.jsonl"   # guests' Right / Wrong kind taps, kept apart from the owner's labels.jsonl
 
 
 def _int(name: str, default: int) -> int:
@@ -270,12 +271,65 @@ def load_result(user_id: int | str, rid: str) -> dict | None:
         return None
 
 
+def save_result(user_id: int | str, record: dict) -> None:
+    path = result_path(user_id, record["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def card_rows(record: dict, has_calendar: bool, rated: bool = False) -> list[list[tuple[str, str]]]:
+    """Buttons under a guest's result card, as (text, callback data) pairs. "url:" data means a link button."""
+    rid = record["id"]
+    top = [("\U0001f4d6 Full notes", f"gn:{rid}")]
+    if has_calendar:
+        top.append(("\U0001f4c5 Add to calendar", f"gcal:{rid}"))
+    rows = [top]
+    if not rated:
+        rows.append([("\U0001f44d Right kind", f"gok:{rid}"), ("\U0001f44e Wrong kind", f"gbad:{rid}")])
+    if record.get("comment_ask") and str(record.get("url", "")).startswith("http"):
+        rows.append([("\U0001f4ac Open reel to comment", "url:" + record["url"])])
+    return rows
+
+
+# ---------- ratings ----------
+
+def save_label(user_id: int, rid: str, predicted: str, label: str) -> None:
+    entry = {"guest": user_id, "id": rid, "predicted": predicted, "label": label, "correct": predicted == label,
+             "at": datetime.now().isoformat(timespec="seconds")}
+    with GUEST_LABELS.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def latest_labels() -> dict:
+    """One rating per guest and reel; a later correction replaces an earlier one."""
+    labels = {}
+    if GUEST_LABELS.exists():
+        for line in GUEST_LABELS.read_text(encoding="utf-8").split("\n"):  # not splitlines(), see CLAUDE.md
+            try:
+                entry = json.loads(line)
+                labels[(entry["guest"], entry["id"])] = entry
+            except (json.JSONDecodeError, KeyError):
+                continue
+    return labels
+
+
+def accuracy_line() -> str:
+    labels = latest_labels()
+    if not labels:
+        return "Guests: no ratings yet."
+    right = sum(1 for e in labels.values() if e["correct"])
+    people = len({g for g, _ in labels})
+    return (f"Guests: {right}/{len(labels)} = {100 * right / len(labels):.0f}% right "
+            f"({people} {'person' if people == 1 else 'people'})")
+
+
 # ---------- text ----------
 
 HELP = ("\U0001f44b You're a guest on Reel Agent.\n\n"
         "Share any Instagram reel here (Share \u2192 Telegram \u2192 this bot, or paste the link). "
         "A minute later you get notes good enough that you won't need to rewatch it: the idea, every tool and "
         "link it mentions, the steps and any code. Tap \U0001f4d6 Full notes for everything.\n\n"
+        "If a reel has a deadline or event date, \U0001f4c5 Add to calendar puts it in your phone's calendar.\n\n"
         f"You can send up to {DAILY} reels a day. Planning, reminders and study plans are only for the owner.")
 
 
@@ -283,7 +337,8 @@ def open_help() -> str:
     return ("\U0001f44b Hi! This is Reel Agent, a personal AI agent. You can try it here.\n\n"
             "Share one Instagram reel (Share \u2192 Telegram \u2192 this bot, or paste the link). "
             "A minute or two later you get notes good enough that you won't need to rewatch it: the idea, the "
-            "tools and links it mentions, the steps and any code. Tap \U0001f4d6 Full notes for everything.\n\n"
+            "tools and links it mentions, the steps and any code. Tap \U0001f4d6 Full notes for everything. "
+            "If it has a deadline or event date, \U0001f4c5 Add to calendar puts it in your phone's calendar.\n\n"
             "It runs on one small server with free API limits, so trying it is kept small:\n"
             f"\u2022 {OPEN_DAILY} reel a day, {OPEN_TOTAL} in total\n"
             f"\u2022 reels up to {OPEN_MAX_S} seconds\n"

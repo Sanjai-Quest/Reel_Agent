@@ -1010,7 +1010,8 @@ async def on_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     labels = latest_labels()
     results = [json.loads(p.read_text(encoding="utf-8")) for p in RESULTS.glob("*.json")]
     if not labels:
-        await update.message.reply_text(f"{len(results)} reels processed, none rated yet. Tap Right / Wrong under a result.")
+        await update.message.reply_text(f"{len(results)} reels processed, none rated yet. Tap Right / Wrong under a result.\n"
+                                        + guests.accuracy_line())
         return
     right = sum(1 for e in labels.values() if e["correct"])
     misses = [f"- {e['predicted'].replace('_', ' ')} -> should be {e['label'].replace('_', ' ')}"
@@ -1020,6 +1021,7 @@ async def on_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"Kind accuracy: {right}/{len(labels)} = {100 * right / len(labels):.0f}%",
         f"Processed: {len(results)} reels, rated: {len(labels)}",
         f"Average time: {sum(times) / len(times):.0f} s per reel" if times else "",
+        guests.accuracy_line(),
     ]
     if misses:
         lines += ["", "Mistakes:"] + misses[-10:]
@@ -1359,6 +1361,13 @@ def guest_in_flight(user_id: int) -> bool:
     return False
 
 
+def guest_card_markup(record: dict, rated: bool = False) -> InlineKeyboardMarkup:
+    has_cal = actions.calendar_file(record, None) is not None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, url=d[4:]) if d.startswith("url:")
+                                  else InlineKeyboardButton(t, callback_data=d) for t, d in row]
+                                 for row in guests.card_rows(record, has_cal, rated)])
+
+
 async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Everything a guest can do: share reels, read their notes, see help."""
     user = update.effective_user
@@ -1374,11 +1383,48 @@ async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return   # muted or flooding: nothing else runs
     if update.callback_query:
         query = update.callback_query
-        if query.data.startswith("gn:"):
-            record = guests.load_result(user.id, query.data[3:])
+        action, _, rest = query.data.partition(":")
+        rid, _, label = rest.partition(":")
+        record = guests.load_result(user.id, rid) if action in ("gn", "gcal", "gok", "gbad", "gfix") else None
+        if action in ("gn", "gcal", "gok", "gbad", "gfix") and record is None:
+            await query.answer("That result no longer exists.")
+            return
+        if action == "gn":
             await query.answer()
-            if record:
-                await query.message.reply_text(notes_text(record), disable_web_page_preview=True)
+            await query.message.reply_text(notes_text(record), disable_web_page_preview=True)
+            return
+        if action == "gcal":
+            data = actions.calendar_file(record, None)
+            if not data:
+                await query.answer("No deadline or event date in this reel.")
+                return
+            await query.answer()
+            await query.message.reply_document(
+                InputFile(io.BytesIO(data), filename=f"{re.sub(r'[^A-Za-z0-9]+', '_', record.get('topic', rid))[:40]}.ics"),
+                caption="Open this file on your phone to add it to your calendar. It reminds you before the date.")
+            return
+        if action in ("gok", "gfix"):
+            if action == "gfix" and label not in KINDS:
+                await query.answer()
+                return
+            guests.save_label(user.id, rid, record["kind"], label or record["kind"])
+            note = "\n\n\u2705 marked right, thanks"
+            if action == "gfix":
+                record.update({"kind": label, "kind_corrected": True})
+                guests.save_result(user.id, record)
+                note = f"\n\n\u270f\ufe0f corrected to: {label.replace('_', ' ')}, thanks"
+            await query.answer("Thanks, that helps.")
+            try:
+                await query.edit_message_text(query.message.text + note, disable_web_page_preview=True,
+                                              reply_markup=guest_card_markup(record, rated=True))
+            except Exception:
+                pass  # too old to edit
+            return
+        if action == "gbad":
+            rows = [[InlineKeyboardButton(k.replace("_", " "), callback_data=f"gfix:{rid}:{k}")
+                     for k in KINDS[i:i + 2]] for i in range(0, len(KINDS), 2)]
+            await query.answer("Which kind is it?")
+            await query.edit_message_reply_markup(InlineKeyboardMarkup(rows))
             return
         await query.answer("Guests can share reels and read notes; the rest is for the owner.")
         return
@@ -1415,8 +1461,7 @@ async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 done = guests.load_result(user.id, m.group(1)) if m else None
                 if done:
                     await message.reply_text(f"\U0001f501 You sent this one before: {done.get('topic', '')}",
-                                             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
-                                                 "\U0001f4d6 Full notes", callback_data=f"gn:{done['id']}")]]))
+                                             reply_markup=guest_card_markup(done, rated=True))
                     continue
                 result = await asyncio.to_thread(download, url, open_guest)
                 log({"url": url, "status": "downloaded", "chat_id": user.id, "guest": user.id, **result})

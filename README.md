@@ -87,6 +87,8 @@ The bot belongs to one owner, but anyone can try it. In open mode (the default),
 - one guest reel at a time, and the owner's reels always go first
 - more than 5 messages a minute are ignored, and more than 20 in 10 minutes mutes that chat for a day
 
+A guest's result card has 📖 Full notes, 👍 Right kind / 👎 Wrong kind, and 📅 Add to calendar when the reel has a deadline or event date. The calendar button sends an .ics file, so the reminder lives in the guest's own phone calendar and the bot keeps no schedule for them. Guest ratings go to `data/guest_labels.jsonl`, apart from the owner's, and `/stats` shows guest accuracy on its own line.
+
 Guests' reels never go into the owner's library or plan, and their notes aren't written from the owner's profile. `/guests` shows who's trying it and blocks anyone. `/guests approval` switches back to approval mode, where visitors get a short note and the owner gets a button to let each person in (people let in that way get 10 reels a day). `/guests open` turns open mode back on. All the limits can be changed in `.env`.
 
 ## Stack

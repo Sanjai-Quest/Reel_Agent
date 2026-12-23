@@ -727,11 +727,9 @@ def finish_guest(record: dict, entry: dict, msg: int | None) -> None:
     """A guest's reel: saved in their own folder, card in their chat, no plan, no owner buttons."""
     record["guest"] = entry["guest"]
     record.pop("planned_for", None)
-    path = guests.result_path(entry["guest"], entry["id"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [[{"text": "\U0001f4d6 Full notes", "callback_data": f"gn:{entry['id']}"}]]
-    if record.get("comment_ask") and str(record.get("url", "")).startswith("http"):
-        rows.append([{"text": "\U0001f4ac Open reel to comment", "url": record["url"]}])
+    has_cal = actions.calendar_file(record, None) is not None
+    rows = [[{"text": t, "url": d[4:]} if d.startswith("url:") else {"text": t, "callback_data": d} for t, d in row]
+            for row in guests.card_rows(record, has_cal)]
     text = result_text(record)
     if record.get("comment_ask"):   # guests can't send resources back, so don't ask them to
         text = text.replace(", then paste or send me what they DM you (PDF, GitHub or any link)", "")
@@ -739,7 +737,7 @@ def finish_guest(record: dict, entry: dict, msg: int | None) -> None:
     payload = {"text": text, "reply_markup": {"inline_keyboard": rows}}
     sent = (msg is not None and tg("editMessageText", {"message_id": msg, **payload})) or tg("sendMessage", payload)
     record["notified"] = bool(sent)
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    guests.save_result(entry["guest"], record)
     if not KEEP_VIDEOS:
         Path(entry["file"]).unlink(missing_ok=True)
     print(f"[done] {entry['id']} (guest {entry['guest']})  {record['kind']}  {record['processing_s']} s")
