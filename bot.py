@@ -28,7 +28,7 @@ import planner
 import study
 import welcome
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
+from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 from yt_dlp import YoutubeDL
@@ -1555,7 +1555,14 @@ async def set_menu(app: Application) -> None:
             app.bot_data["owner_name"] = (await app.bot.get_chat(OWNER_ID)).first_name or ""
         except Exception:
             app.bot_data["owner_name"] = ""
-    await app.bot.set_my_commands([
+    # Everyone else sees only /help in the "/" menu; the full list is shown in the owner's chat alone.
+    try:
+        await app.bot.set_my_commands([BotCommand("help", "How to use this bot")], scope=BotCommandScopeDefault())
+    except Exception as exc:
+        print(f"couldn't set the guest menu: {exc}")
+    if not OWNER_ID:
+        return
+    await app.bot.set_my_commands(scope=BotCommandScopeChat(OWNER_ID), commands=[
         BotCommand("help", "How this bot works, and setup"),
         BotCommand("plans", "Starred events and when they're planned"),
         BotCommand("study", "Your study plans and progress"),
