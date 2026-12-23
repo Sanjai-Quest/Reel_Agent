@@ -32,6 +32,7 @@ from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Inp
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
 from yt_dlp import YoutubeDL
+from yt_dlp.utils import match_filter_func
 
 load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -84,7 +85,8 @@ def log(entry: dict) -> None:
         f.write(json.dumps(entry) + "\n")  # ascii-escaped: no raw \u2028 in the queue file
 
 
-def download(url: str) -> dict:
+def download(url: str, limited: bool = False) -> dict:
+    """limited=True (open-mode guests): refuse reels over OPEN_MAX_S seconds or OPEN_MAX_MB before downloading."""
     opts = {
         "outtmpl": str(REELS / "%(id)s.%(ext)s"),
         "format": "mp4/best",
@@ -95,8 +97,18 @@ def download(url: str) -> dict:
     }
     if Path(COOKIES_FILE).exists():
         opts["cookiefile"] = COOKIES_FILE
+    if limited:
+        # no "?" in the filter: a reel whose length Instagram doesn't report is refused too
+        opts["match_filter"] = match_filter_func(f"duration <= {guests.OPEN_MAX_S}")
+        opts["max_filesize"] = guests.OPEN_MAX_MB * 1024 * 1024
     with YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
+    if limited:
+        file = REELS / f"{info.get('id')}.{info.get('ext', 'mp4')}"
+        if not file.exists():
+            (REELS / f"{info.get('id')}.info.json").unlink(missing_ok=True)
+            raise ValueError(f"guests can send reels up to {guests.OPEN_MAX_S} seconds and {guests.OPEN_MAX_MB} MB. "
+                             "This one is longer or bigger, or Instagram didn't say how long it is")
     return {
         "id": info.get("id"),
         "file": str(REELS / f"{info.get('id')}.{info.get('ext', 'mp4')}"),
@@ -820,6 +832,12 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_message(int(uid), "\u2705 You've been let in!\n\n" + guests.HELP)
             except Exception:
                 pass
+        elif action == "blk":
+            guests.block(int(uid), load_name(int(uid)))
+            await query.answer("Blocked.")
+            await query.edit_message_reply_markup(None)
+            await query.message.reply_text(f"\U0001f6ab Blocked {uid}. They get no replies at all now. "
+                                           f"Undo with /guests unblock {uid}.")
         else:
             guests.remove(int(uid))
             await query.answer("Removed.")
@@ -1240,6 +1258,15 @@ async def gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not OWNER_ID or user is None or user.id == OWNER_ID:
         return  # owner (or first-time setup): carry on to the normal handlers
+    if guests.is_blocked(user.id):
+        if update.callback_query:
+            await update.callback_query.answer()
+        raise ApplicationHandlerStop   # blocked: no reply at all
+    if not guests.is_guest(user.id) and guests.mode() == "open":
+        await join_open(update, context)
+        message = update.effective_message
+        if not (message and IG_URL.search(message.text or message.caption or "")):
+            raise ApplicationHandlerStop   # they got the intro; a reel in the first message goes straight on
     if guests.is_guest(user.id):
         await guest_update(update, context)
         raise ApplicationHandlerStop
@@ -1296,9 +1323,55 @@ async def on_plans(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                                     reply_markup=InlineKeyboardMarkup(rows) if rows else None)
 
 
+async def join_open(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Open mode: anyone who opens the bot becomes a guest with the tight open-mode limits."""
+    user = update.effective_user
+    who = f"@{user.username}" if user.username else (user.full_name or str(user.id))
+    guests.add(user.id, who, via="open")
+    if update.callback_query:
+        await update.callback_query.answer()
+    elif update.effective_message:
+        await update.effective_message.reply_text(guests.open_help(), disable_web_page_preview=True)
+        welcome.short_note_due(user.id)   # starts the 10-minute wait before the help is sent again
+    if os.getenv("VISITOR_ALERTS", "1") != "0" and guests.alert_allowed():   # at most 10 a day
+        block_btn = InlineKeyboardMarkup([[InlineKeyboardButton("\U0001f6ab Block", callback_data=f"gu:blk:{user.id}")]])
+        try:
+            await context.bot.send_message(
+                OWNER_ID, f"\U0001f44b {who} started trying your bot (open mode: {guests.OPEN_DAILY} reel a day, "
+                          f"{guests.OPEN_TOTAL} in total, nothing goes into your library). /guests to see everyone.",
+                reply_markup=block_btn)
+        except Exception:
+            pass
+
+
+def guest_in_flight(user_id: int) -> bool:
+    """A guest reel that's downloaded but not processed yet (open-mode guests get one at a time)."""
+    if not INBOX.exists():
+        return False
+    for line in INBOX.read_text(encoding="utf-8").split("\n"):   # not splitlines(): captions can hold \u2028
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("guest") == user_id and entry.get("status") == "downloaded" and entry.get("id"):
+            if not guests.result_path(user_id, entry["id"]).exists():
+                return True
+    return False
+
+
 async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Everything a guest can do: share reels, read their notes, see help."""
     user = update.effective_user
+    open_guest = guests.is_open_guest(user.id)
+    flood = None if guests.muted(user.id) else guests.flood(user.id)
+    if guests.muted(user.id) or flood:
+        if update.callback_query:
+            await update.callback_query.answer()
+        if flood == "mute":
+            guests.mute(user.id)
+            if update.effective_message:
+                await update.effective_message.reply_text("That's a lot of messages. I'll ignore this chat for a day.")
+        return   # muted or flooding: nothing else runs
     if update.callback_query:
         query = update.callback_query
         if query.data.startswith("gn:"):
@@ -1315,16 +1388,28 @@ async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     text = message.text or message.caption or ""
     urls = [m.group(0) for m in IG_URL.finditer(text)]
     if not urls:
-        await message.reply_text(guests.HELP)
+        # help again at most every 10 minutes, so chatting at the bot gets little back
+        if welcome.short_note_due(user.id, every_s=600):
+            await message.reply_text(guests.open_help() if open_guest else guests.HELP, disable_web_page_preview=True)
         return
-    for url in urls[:3]:
-        if guests.used_today(user.id) >= guests.DAILY:
+    for url in urls[:1] if open_guest else urls[:3]:
+        if open_guest:
+            reason = guests.open_refusal(user.id)
+            if reason:
+                if reason != "busy" or guests.tell_busy_once(user.id):
+                    await message.reply_text(guests.refusal_text(reason, welcome.REPO_URL), disable_web_page_preview=True)
+                return
+            if guest_in_flight(user.id):
+                await message.reply_text("Your last reel is still being worked on. Send the next one after its notes arrive.")
+                return
+        elif guests.used_today(user.id) >= guests.DAILY:
             await message.reply_text(f"That's {guests.DAILY} reels today, the daily limit for guests. "
                                      "Send more tomorrow.")
             return
         await message.reply_text("Got it. Downloading...")
         async with download_lock:
             try:
+                guests.note_try(user.id)   # counted before Instagram is asked, so failed tries count too
                 url = await asyncio.to_thread(resolve, url)
                 m = REEL_ID.search(url)
                 done = guests.load_result(user.id, m.group(1)) if m else None
@@ -1333,28 +1418,67 @@ async def guest_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                                              reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                                                  "\U0001f4d6 Full notes", callback_data=f"gn:{done['id']}")]]))
                     continue
-                result = await asyncio.to_thread(download, url)
+                result = await asyncio.to_thread(download, url, open_guest)
                 log({"url": url, "status": "downloaded", "chat_id": user.id, "guest": user.id, **result})
                 guests.count_one(user.id)
-                await message.reply_text("Queued. Your notes will appear here in a minute or two.")
+                wait = " Reels from the owner go first, so it may take a little longer." if open_guest else ""
+                await message.reply_text("Queued. Your notes will appear here in a minute or two." + wait)
             except Exception as exc:
                 await message.reply_text(f"Couldn't download that one: {str(exc)[:150]}")
 
 
 async def on_guests(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Guests, the mode, and today's open-mode use. /guests open | approval | block <id> | unblock <id>"""
     if update.effective_user.id != OWNER_ID:
         return
-    current = guests.load()
-    if not current:
-        await update.message.reply_text("No guests yet. When someone opens the bot, you get a message with a "
-                                        "\u2705 Let them use it button.")
+    args = [a.lower() for a in (context.args or [])]
+    if args and args[0] in guests.MODES:
+        guests.set_mode(args[0])
+        await update.message.reply_text(
+            f"\U0001f513 Open mode on. Anyone who opens the bot can try it: {guests.OPEN_DAILY} reel a day, "
+            f"{guests.OPEN_TOTAL} in total, up to {guests.OPEN_MAX_S} s, at most {guests.OPEN_DAY_CAP} downloads a day "
+            "for everyone together. Your reels always go first." if args[0] == "open" else
+            "\U0001f512 Approval mode on. New visitors get the intro note and you get a button to let them in. "
+            "People who already joined stay guests; remove them below if you want.")
         return
-    lines, rows = [f"Guests ({guests.DAILY} reels a day each):"], []
-    for uid, g in current.items():
-        used = g.get("count", {}).get(date.today().isoformat(), 0)
-        lines.append(f"\u2022 {g['name']}: {used} today")
-        rows.append([InlineKeyboardButton(f"\U0001f6ab Remove {g['name'][:30]}", callback_data=f"gu:del:{uid}")])
-    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(rows))
+    if len(args) == 2 and args[0] in ("block", "unblock") and args[1].lstrip("-").isdigit():
+        uid = int(args[1])
+        if args[0] == "block":
+            guests.block(uid, load_name(uid))
+            await update.message.reply_text("\U0001f6ab Blocked. They get no replies at all now.")
+        else:
+            await update.message.reply_text("Unblocked." if guests.unblock(uid) else "They weren't blocked.")
+        return
+    current, today = guests.load(), date.today().isoformat()
+    owner_let_in = {k: g for k, g in current.items() if g.get("via") != "open"}
+    open_ones = sorted(((k, g) for k, g in current.items() if g.get("via") == "open"),
+                       key=lambda kg: kg[1].get("added", ""), reverse=True)
+    mode = guests.mode()
+    lines = [f"Mode: {mode}. " + (f"Anyone can try it ({guests.OPEN_DAILY} a day, {guests.OPEN_TOTAL} in total)."
+                                  if mode == "open" else "People need you to let them in."),
+             f"Open-mode downloads today: {guests.open_tries_today()}/{guests.OPEN_DAY_CAP}.",
+             "Switch: /guests open or /guests approval. Block by id: /guests block <id>.", ""]
+    rows = []
+    if owner_let_in:
+        lines.append(f"Let in by you ({guests.DAILY} a day each):")
+        for uid, g in owner_let_in.items():
+            lines.append(f"\u2022 {g['name']}: {g.get('count', {}).get(today, 0)} today")
+            rows.append([InlineKeyboardButton(f"\U0001f6ab Remove {g['name'][:30]}", callback_data=f"gu:del:{uid}")])
+    if open_ones:
+        lines.append(f"\nTrying it in open mode: {len(open_ones)}" + (" (newest 15)" if len(open_ones) > 15 else ""))
+        for uid, g in open_ones[:15]:
+            lines.append(f"\u2022 {g['name']} ({uid}): {g.get('total', 0)}/{guests.OPEN_TOTAL} reels")
+            rows.append([InlineKeyboardButton(f"\U0001f6ab Block {g['name'][:30]}", callback_data=f"gu:blk:{uid}")])
+    if not owner_let_in and not open_ones:
+        lines.append("No guests yet.")
+    blocked = guests.settings()["blocked"]
+    if blocked:
+        lines.append(f"\nBlocked: {len(blocked)}. Unblock with /guests unblock <id>.")
+    await update.message.reply_text("\n".join(lines)[:4000], reply_markup=InlineKeyboardMarkup(rows[:40]) if rows else None)
+
+
+def load_name(uid: int) -> str:
+    return guests.load().get(str(uid), {}).get("name", str(uid))
 
 
 async def on_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1381,7 +1505,7 @@ async def set_menu(app: Application) -> None:
         BotCommand("help", "How this bot works, and setup"),
         BotCommand("plans", "Starred events and when they're planned"),
         BotCommand("study", "Your study plans and progress"),
-        BotCommand("guests", "People you let use the bot"),
+        BotCommand("guests", "Guests, open or approval mode, block someone"),
         BotCommand("today", "What's planned today"),
         BotCommand("week", "Your plan for the next 7 days"),
         BotCommand("slots", "Set your free time, e.g. /slots weekdays 8:30pm-9:30pm"),

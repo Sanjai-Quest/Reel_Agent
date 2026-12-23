@@ -80,7 +80,14 @@ Groq (gpt-oss-120b, with Whisper for audio) is the default. Gemini can watch the
 | `/me` | a few lines about you |
 | `/help` | setup checklist and guide |
 
-The bot belongs to one owner. Anyone else who opens it gets a short note explaining what it is, with a link here, and the owner gets a button to let them in as a guest. Guests can share reels and get notes in their own chat (10 a day by default). Their reels never go into the owner's library or plan, and their notes aren't written from the owner's profile. `/guests` lists and removes them.
+The bot belongs to one owner, but anyone can try it. In open mode (the default), whoever opens the bot becomes a guest and can share reels and get notes in their own chat. Trying it is kept small, because the spare Instagram account, Groq's free tier and the 1 GiB server are shared:
+
+- 1 reel a day per person, 3 in total, up to 90 seconds and 40 MB (checked before downloading)
+- 2 download tries a day per person, failed ones included, and 8 downloads a day for all guests together; after that it says "busy today"
+- one guest reel at a time, and the owner's reels always go first
+- more than 5 messages a minute are ignored, and more than 20 in 10 minutes mutes that chat for a day
+
+Guests' reels never go into the owner's library or plan, and their notes aren't written from the owner's profile. `/guests` shows who's trying it and blocks anyone. `/guests approval` switches back to approval mode, where visitors get a short note and the owner gets a button to let each person in (people let in that way get 10 reels a day). `/guests open` turns open mode back on. All the limits can be changed in `.env`.
 
 ## Stack
 
@@ -121,7 +128,7 @@ On the server the worker runs with `CLOUD=1`: no local models (the VM has 1 GB o
 
 ## Limits
 
-- Instagram can block the spare account if it downloads too much. Use one you don't mind losing.
+- Instagram can block the spare account if it downloads too much. Use one you don't mind losing. The open-mode limits above are there to keep guests from causing that.
 - The events radar reads public listing pages, not official APIs, so a site can change and break its part. `/events status` shows which one.
 - Groq's free tier has per-minute limits. The worker waits and retries when it hits them.
 - Scanned PDFs have no text to read, and very long PDFs are read up to about 25 pages.

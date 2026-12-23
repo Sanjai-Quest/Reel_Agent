@@ -1031,6 +1031,7 @@ def main() -> None:
     waiting_before: list[str] = []
     while True:
         queue = [e for e in pending() if _failures.get(e["id"], 0) < MAX_TRIES]
+        queue.sort(key=lambda e: bool(e.get("guest")))   # the owner's reels first (stable: oldest first within each)
         ids = [e["id"] for e in queue]
         if ids and ids != waiting_before:
             print(f"[queue] {len(ids)} waiting: {', '.join(ids[:5])}")
@@ -1050,6 +1051,8 @@ def main() -> None:
                                                f"{str(exc)[:200]}\nIt will be retried after a restart."})
             finally:
                 _ctx.chat, _ctx.guest = OWNER_ID, None
+            if entry.get("guest"):
+                break   # one guest reel at a time, then look again so a new reel from the owner jumps ahead
         time.sleep(5)   # reels never wait behind reminders or the events radar
 
 
