@@ -61,8 +61,11 @@ Check "Connecting to the server"
 
 Step "Stopping the laptop copy (two copies of one bot would fight over messages)"
 if (Test-Path ".\stop.ps1") { & .\stop.ps1 }
-try { Disable-ScheduledTask -TaskName "ReelAgent" | Out-Null; Write-Host "Laptop autostart turned off." }
-catch { Write-Host "No ReelAgent scheduled task found (fine)." }
+# -ErrorAction Stop matters: without it a refused change (task made with admin rights) printed "turned off" anyway
+if (Get-ScheduledTask -TaskName "ReelAgent" -ErrorAction SilentlyContinue) {
+    try { Unregister-ScheduledTask -TaskName "ReelAgent" -Confirm:$false -ErrorAction Stop; Write-Host "Laptop autostart removed." }
+    catch { Write-Host "Couldn't remove the ReelAgent startup task. Run PowerShell as Administrator and run: Unregister-ScheduledTask -TaskName ReelAgent -Confirm:`$false" -ForegroundColor Yellow }
+} else { Write-Host "No ReelAgent startup task on this laptop (fine)." }
 
 Step "Installing on the server (2-5 minutes)"
 ssh @ssh $target "curl -fsSL https://raw.githubusercontent.com/Sanjai-Quest/Reel_Agent/main/deploy/azure/setup.sh | bash"
